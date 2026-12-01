@@ -35,6 +35,7 @@ Options:
     --config        Path to draft model config.json (default: {input_dir}/config.json)
     --target-model-path  Target model (HF hub id or path) — auto-generates config.json if missing
     --dtype         Output dtype (float16, bfloat16, float32). Use float16 for FP8 target models
+    --per-expert-moe  Per-expert MoE names, as in the released GLM-5.3-Flash DFly2 drafter
     -f, --force     Overwrite output directory if exists
     --analyze-vocab Analyze token coverage at various draft vocab sizes (no conversion)
     --prune-vocab   Enable vocabulary pruning (requires --dataset-path and --draft-vocab-size)
@@ -58,6 +59,7 @@ from tqdm import tqdm
 from typing_extensions import override
 
 from angelspec.models.draft import AutoDraftModel, AutoDraftModelConfig
+from angelspec.models.draft.dflash import split_moe_experts
 
 logging.basicConfig(
     level=logging.INFO,
@@ -246,8 +248,13 @@ def _extract_model_weights(
     return model_state
 
 
-def _prepare_export_tensors(hf_model, export_for_vllm: bool) -> dict[str, torch.Tensor]:
+def _prepare_export_tensors(
+    hf_model, export_for_vllm: bool, per_expert_moe: bool = False
+) -> dict[str, torch.Tensor]:
     tensors = hf_model.state_dict()
+    if per_expert_moe:
+        logger.info("Exporting MoE layers per expert")
+        tensors = split_moe_experts(tensors)
     if export_for_vllm:
         logger.info("Exporting vLLM-compatible checkpoint keys")
         return _remap_weight_keys(tensors)
@@ -256,10 +263,15 @@ def _prepare_export_tensors(hf_model, export_for_vllm: bool) -> dict[str, torch.
 
 
 def _save_without_vocab_pruning(
-    hf_model, output_dir: str, raw_config: dict, vocab_size: int, export_for_vllm: bool = False
+    hf_model,
+    output_dir: str,
+    raw_config: dict,
+    vocab_size: int,
+    export_for_vllm: bool = False,
+    per_expert_moe: bool = False,
 ) -> None:
     version = _get_angelspec_version()
-    tensors = _prepare_export_tensors(hf_model, export_for_vllm)
+    tensors = _prepare_export_tensors(hf_model, export_for_vllm, per_expert_moe)
     save_file(
         tensors,
         os.path.join(output_dir, "model.safetensors"),
@@ -290,8 +302,9 @@ def _save_with_vocab_pruning(
     d2t: torch.Tensor,
     t2d: torch.Tensor,
     export_for_vllm: bool = False,
+    per_expert_moe: bool = False,
 ) -> None:
-    tensors = _prepare_export_tensors(hf_model, export_for_vllm)
+    tensors = _prepare_export_tensors(hf_model, export_for_vllm, per_expert_moe)
     tensors["t2d"] = t2d
     tensors["d2t"] = d2t
 
@@ -467,6 +480,7 @@ def _convert_fsdp_to_hf(
     prompt_key: str = "conversations",
     max_seq_length: int = 32768,
     cache_dir: Optional[str] = None,
+    per_expert_moe: bool = False,
 ) -> None:
     logger.info("Loading FSDP model from %s", input_dir)
     t = time.time()
@@ -531,7 +545,12 @@ def _convert_fsdp_to_hf(
                 f"Use --prune-vocab to generate t2d/d2t token mappings during conversion."
             )
         _save_without_vocab_pruning(
-            hf_model, output_dir, raw_config, vocab_size, export_for_vllm=export_for_vllm
+            hf_model,
+            output_dir,
+            raw_config,
+            vocab_size,
+            export_for_vllm=export_for_vllm,
+            per_expert_moe=per_expert_moe,
         )
         return
 
@@ -568,6 +587,7 @@ def _convert_fsdp_to_hf(
         d2t,
         t2d,
         export_for_vllm=export_for_vllm,
+        per_expert_moe=per_expert_moe,
     )
 
 
@@ -615,6 +635,13 @@ def _parse_args() -> argparse.Namespace:
         "--vllm",
         action="store_true",
         help="Export vLLM-compatible checkpoint keys. Defaults to native keys for sglang.",
+    )
+    parser.add_argument(
+        "--per-expert-moe",
+        action="store_true",
+        help="Per-expert MoE names (mlp.experts.<e>.*, mlp.gate, mlp.shared_experts), as in "
+        "the released GLM-5.3-Flash DFly2 drafter, instead of the fused "
+        "mlp.experts_{gate,up,down}_proj the drafter trains with",
     )
     parser.add_argument(
         "--dtype",
@@ -774,4 +801,5 @@ if __name__ == "__main__":
         prompt_key=args.prompt_key,
         max_seq_length=args.max_seq_length,
         cache_dir=args.cache_dir,
+        per_expert_moe=args.per_expert_moe,
     )

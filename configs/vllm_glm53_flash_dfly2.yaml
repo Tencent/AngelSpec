@@ -48,7 +48,7 @@ training:
   save_per_epoch: false
   distributed_timeout_minutes: 30
   train_env_vars: '{"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}'
-  dflash_block_size: 8
+  dflash_block_size: 6
   dflash_num_anchors: 512
   dflash_loss_objective: dpace
   dflash_dpace_alpha: 0.5
