@@ -432,7 +432,7 @@ def test_attention_and_mixes_copy_the_checkpoint():
     draft = nn.Module()
     draft.layers = nn.ModuleList([layer])
     dsv41_target.init_attention_from_dsv41_target(draft, TARGET_PATH, [28])
-    dsv41_target.init_hc_from_dsv41_target(draft, TARGET_PATH, [28])
+    dsv41_target.init_hc_from_target(draft, TARGET_PATH, [28])
     reader = dsv41_target._TargetReader(TARGET_PATH)
     assert torch.equal(
         layer.input_layernorm.weight, reader.tensor("layers.28.attn_norm.weight").float()

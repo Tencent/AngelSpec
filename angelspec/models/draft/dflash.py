@@ -43,6 +43,7 @@ Architecture overview:
 import json
 import math
 import os
+import re
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -193,8 +194,9 @@ class DFlashConfig(PretrainedConfig):
         # or one list of expert ids per draft layer. A subset may route fewer experts
         # per token (num_experts_per_tok) than the target.
         target_mlp_init_experts: Optional[Union[str, List[List[int]]]] = None,
-        # DeepSeek-V4.1's mHC residual: hc_mult copies mixed around each sublayer, the mixes
-        # starting as target_hc_init_layers' (zero mixes would keep the copies identical).
+        # DeepSeek-V4.1's and GLM-5.3's mHC residual: hc_mult copies mixed around each
+        # sublayer, the mixes starting as target_hc_init_layers' (zero mixes would keep the
+        # copies identical).
         hc_mult: int = 1,
         hc_sinkhorn_iters: int = 20,
         hc_eps: float = 1e-6,
@@ -684,9 +686,10 @@ class DFlashConfig(PretrainedConfig):
         if isinstance(hc_mult, bool) or not isinstance(hc_mult, int) or hc_mult < 1:
             raise ValueError(f"hc_mult must be a positive int, got {hc_mult!r}")
         if hc_mult > 1:
-            if attention_type != "dsv41_mla":
+            if attention_type not in ("dsv41_mla", "glm53_mla"):
                 raise ValueError(
-                    "hc_mult > 1 is DeepSeek-V4.1's mHC residual; set attention_type 'dsv41_mla'"
+                    "hc_mult > 1 is DeepSeek-V4.1's and GLM-5.3's mHC residual; set "
+                    "attention_type 'dsv41_mla' or 'glm53_mla'"
                 )
             if target_hc_init_layers is None:
                 raise ValueError(
@@ -1454,6 +1457,73 @@ class DFlashDecoderLayer(nn.Module):
         draft_hidden = residual + draft_hidden
 
         return (draft_hidden, projected_latent) if return_context_latent else draft_hidden
+
+
+# A ``draft_mlp_type="moe"`` layer's MoE in two layouts: fused, as Hy3MoE trains it
+# (mlp.experts_{gate,up,down}_proj.weight [E, in, out]), and per expert, as the released
+# GLM-5.3-Flash DFly2 checkpoint stores it (mlp.experts.<e>.{gate,up,down}_proj.weight
+# [out, in]). The router, expert bias and shared expert are renamed along with them.
+_FUSED_EXPERTS_KEY = re.compile(r"^((?:.*\.)?mlp\.)experts_(gate|up|down)_proj\.weight$")
+_PER_EXPERT_KEY = re.compile(r"^((?:.*\.)?mlp\.)experts\.(\d+)\.(gate|up|down)_proj\.weight$")
+_MLP_KEY = re.compile(r"^((?:.*\.)?mlp\.)(.+)$")
+_MOE_RENAMES = (  # (fused, per expert), under the same mlp. prefix
+    ("router.gate.weight", "gate.weight"),
+    ("expert_bias", "gate.e_score_correction_bias"),
+    ("shared_mlp.", "shared_experts."),
+)
+
+
+def _rename_moe_key(key: str, moe_prefixes, renames) -> str:
+    match = _MLP_KEY.match(key)
+    if match is None or match.group(1) not in moe_prefixes:
+        return key
+    prefix, name = match.groups()
+    for old, new in renames:
+        if name == old or (old.endswith(".") and name.startswith(old)):
+            return prefix + new + name[len(old) :]
+    return key
+
+
+def split_moe_experts(state_dict: dict) -> dict:
+    """Fused MoE layers -> per expert; ``fuse_moe_experts`` undoes it. Other keys pass."""
+    prefixes = {m.group(1) for m in map(_FUSED_EXPERTS_KEY.match, state_dict) if m}
+    out = {}
+    for key, value in state_dict.items():
+        match = _FUSED_EXPERTS_KEY.match(key)
+        if match is None:
+            out[_rename_moe_key(key, prefixes, _MOE_RENAMES)] = value
+            continue
+        prefix, proj = match.groups()
+        for expert, weight in enumerate(value):
+            out[f"{prefix}experts.{expert}.{proj}_proj.weight"] = weight.t().contiguous()
+    return out
+
+
+def fuse_moe_experts(state_dict: dict) -> dict:
+    """Per-expert MoE layers -> fused, so the released checkpoint loads into the drafter."""
+    experts = {}
+    out = {}
+    for key, value in state_dict.items():
+        match = _PER_EXPERT_KEY.match(key)
+        if match is None:
+            continue
+        prefix, expert, proj = match.groups()
+        experts.setdefault((prefix, proj), {})[int(expert)] = value
+    prefixes = {prefix for prefix, _ in experts}
+    renames = [(new, old) for old, new in _MOE_RENAMES]
+    for key, value in state_dict.items():
+        if _PER_EXPERT_KEY.match(key) is None:
+            out[_rename_moe_key(key, prefixes, renames)] = value
+    for (prefix, proj), weights in experts.items():
+        if sorted(weights) != list(range(len(weights))):
+            raise ValueError(
+                f"{prefix}experts.<e>.{proj}_proj has experts {sorted(weights)}, "
+                f"not 0..{len(weights) - 1}"
+            )
+        out[f"{prefix}experts_{proj}_proj.weight"] = torch.stack(
+            [weights[e].t() for e in range(len(weights))]
+        )
+    return out
 
 
 def build_target_layer_ids(num_target_layers: int, num_hidden_layers: int) -> List[int]:
