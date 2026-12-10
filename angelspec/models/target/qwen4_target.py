@@ -40,7 +40,11 @@ import torch.nn as nn
 
 from angelspec.models.draft.qwen4_indexer import Qwen4QSAIndexer
 from angelspec.models.target.qwen4_kv import Qwen4TargetKV, check_target_kv_layer
-from angelspec.models.target.target_indexer import _text_config, load_target_config
+from angelspec.models.target.target_indexer import (
+    _text_config,
+    document_starts,
+    load_target_config,
+)
 
 #: Layer types that carry a QSA indexer (Qwen4's full-attention layers).
 _QSA_LAYER_TYPES = ("full_attention", "attention")
@@ -101,30 +105,21 @@ class Qwen4TargetIndexer:
         ctx_doc_ids: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """``[B, n_blocks, topk]`` long. ``hidden`` is the one captured input layer."""
+        """``[B, n_blocks, topk]`` long. ``hidden`` is the one captured input layer.
+
+        ``topk`` counts *tokens*: the target's indexer selects whole 4-token blocks, and
+        a block's four tokens all become candidates.
+        """
         (h,) = hidden
         bsz, seq_len, _ = h.shape
-        cos, sin = self._cos_sin(h, seq_len)
-        indices, _ = self.indexer.sparse_indices(
-            h, h, cos, sin, doc_ids=ctx_doc_ids
+        # Text-only drafting: the target's M-RoPE axes agree on every position, so the
+        # positions are the doc-local token index (see Qwen4QSAIndexer's docstring).
+        positions = torch.arange(seq_len, device=h.device).expand(bsz, -1) - document_starts(
+            ctx_doc_ids, bsz, seq_len, h.device
         )
-        # Anchor rows: one row per block start, as the MLA families return.
-        rows = anchor_positions.long().clamp(0, seq_len - 1)
-        gathered = torch.gather(
-            indices, 1, rows.unsqueeze(-1).expand(-1, -1, indices.shape[-1])
+        return self.indexer.candidate_indices(
+            h, positions, anchor_positions, ctx_doc_ids=ctx_doc_ids, topk=self.topk
         )
-        return gathered
-
-    def _cos_sin(self, h: torch.Tensor, seq_len: int):
-        r = self.indexer.rotary_dim
-        inv = self.indexer._freqs(h.device) if hasattr(self.indexer, "_freqs") else None
-        if inv is None:
-            base = 10000.0
-            inv = 1.0 / (base ** (torch.arange(0, r, 2, device=h.device).float() / r))
-        pos = torch.arange(seq_len, device=h.device).float()
-        freqs = torch.outer(pos, inv)
-        emb = torch.cat([freqs, freqs], dim=-1)
-        return emb.cos(), emb.sin()
 
 
 class Qwen4TargetReuse(nn.Module):
@@ -280,4 +275,11 @@ def _indexer_cfg(config: dict):
     c.indexer_compress_ratio = int(text.get("indexer_compress_ratio", 1))
     c.partial_rotary_factor = float(text.get("partial_rotary_factor", 1.0))
     c.rms_norm_eps = float(text.get("rms_norm_eps", 1e-6))
+    # sglang hands QSAIndexer the layer's own attention RoPE and rotates ``rotary_dim``
+    # of it (``_validate_config`` only requires that width to fit the index head), so
+    # the indexer's rotary width and theta are the attention's, not the index head's.
+    attn_head_dim = int(text.get("head_dim", text["hidden_size"] // text["num_attention_heads"]))
+    c.rotary_dim = int(round(attn_head_dim * c.partial_rotary_factor))
+    rope = text.get("rope_parameters") or text.get("rope_scaling") or {}
+    c.rope_theta = float(rope.get("rope_theta", text.get("rope_theta", 10000.0)))
     return c
