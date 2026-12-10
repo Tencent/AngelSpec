@@ -30,6 +30,7 @@ the FSDP-wrapped drafter, so it is neither sharded nor saved with the drafter.
 
 import glob
 import json
+import logging
 import os
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -40,13 +41,15 @@ import torch.distributed as dist
 import torch.nn as nn
 from safetensors import safe_open
 
-from angelspec.data.positions import PositionRecipe, build_position_ids
+from angelspec.data.positions import HY4_TARGET_MODEL_TYPES, PositionRecipe, build_position_ids
 from angelspec.models.draft.llama3_eagle import LlamaRMSNorm, LlamaRotaryEmbedding
 from angelspec.models.draft.mtp import MTPCompressedIndexer, MTPIndexer
 from angelspec.models.ops.mrope import MRotaryEmbedding, validate_mrope_positions
 from angelspec.models.ops.tilelang_dsa import tilelang_dsa_available
 from angelspec.models.ops.ulysses import all_gather_seq, gather_seq_rows
 from angelspec.models.target.block_quant import dequant_fp8_blocks
+
+logger = logging.getLogger(__name__)
 
 #: Initial RoPE table length; the table grows on demand. The target's own
 #: max_position_embeddings (1M) would cost ~0.5 GB of fp32 tables up front.
@@ -97,6 +100,20 @@ def load_target_config(model_path: str) -> dict:
 
 def _text_config(config: dict) -> dict:
     return config.get("text_config") or config
+
+
+def _is_hy4_target(config: dict) -> bool:
+    """Whether ``config`` is a Hy4 / Hy4 flash checkpoint, whose image and video token
+    layout :class:`~angelspec.data.positions.PositionRecipe` reconstructs.
+
+    A VL wrapper names the wrapper at the top level and keeps the text ``model_type``
+    in ``text_config`` (vLLM: "the multimodal checkpoint resolves to its VL config,
+    whose text_config keeps model_type ``hy_v4_flash``"), so both are checked, the way
+    :func:`is_qwen4_target` and its siblings do.
+    """
+    return any(
+        str(c.get("model_type")) in HY4_TARGET_MODEL_TYPES for c in (config, _text_config(config))
+    )
 
 
 def check_target_index_layer(config: dict, layer: int) -> None:
@@ -181,13 +198,41 @@ def target_rope(
 
     Returns ``(rotary_emb, position_recipe)``: an ``MRotaryEmbedding`` and the recipe
     that rebuilds the target's positions from token ids when the target config has an
-    ``mrope_section``, else a 1D ``LlamaRotaryEmbedding`` and ``None``. See
-    :func:`target_rope_parameters` for ``layer``.
+    ``mrope_section`` **and** is a Hy4 target, else a 1D ``LlamaRotaryEmbedding`` and
+    ``None``. See :func:`target_rope_parameters` for ``layer``.
+
+    The recipe is the Hy4 image/video token layout: it reads the token ids that mark
+    image and video spans, so it is only meaningful for a Hy4 checkpoint. An
+    ``mrope_section`` alone does not say a target uses that layout — Qwen4-35B-A3B
+    declares one (it is multimodal) but names only two of the seven fields the recipe
+    reads (``image_token_id`` / ``video_token_id`` at the top level, its own vision
+    placeholders); the five span-boundary ids fall back to Hy4's defaults. Those are
+    ordinary words in Qwen4's vocabulary: a text sample containing one of them is
+    taken for an unclosed image or video span and raises, and one containing a
+    matched pair gets positions no one intended. So a non-Hy4 target gets 1D positions.
+
+    For text that is exact, not an approximation: a text-only request has the same
+    position on all three M-RoPE axes (sglang: ``mrope_positions = positions
+    .unsqueeze(0).expand(3, -1)``), and then the M-RoPE table, interleaved or not, is
+    elementwise the 1D table. A multimodal sample on a non-Hy4 target is therefore
+    out of scope for this path: no provider reconstructs its positions.
     """
     text = _text_config(config)
     rope = target_rope_parameters(config, layer)
     theta = float(rope.get("rope_theta", text.get("rope_theta", 10000.0)))
     if rope.get("mrope_section") is None:
+        return (
+            LlamaRotaryEmbedding(rope_dim, max_position_embeddings=_ROPE_TABLE_LEN, base=theta),
+            None,
+        )
+    if not _is_hy4_target(config):
+        logger.warning(
+            "Target %s declares mrope_section but is not a Hy4 target: its positions are "
+            "rebuilt as text (1D RoPE, theta=%g). That is exact for text-only samples; "
+            "multimodal samples are not supported on this path.",
+            config.get("model_type", text.get("model_type")),
+            theta,
+        )
         return (
             LlamaRotaryEmbedding(rope_dim, max_position_embeddings=_ROPE_TABLE_LEN, base=theta),
             None,

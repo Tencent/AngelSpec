@@ -117,6 +117,9 @@ def _target_config(mrope=False, theta=10000.0, **overrides):
             config["rope_parameters"], mrope_section=[2, 1, 1], mrope_interleaved=True
         )
         config.update(
+            # The Hy4 token layout is what target_rope() needs to rebuild M-RoPE
+            # positions from token ids, and it only does so for a Hy4 checkpoint.
+            model_type="hy_v4_flash",
             image_start_token_id=IMG_START,
             image_end_token_id=IMG_END,
             image_newline_token_id=IMG_NL,
