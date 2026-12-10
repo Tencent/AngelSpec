@@ -122,6 +122,14 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         self.final_layer_from_last_hidden = bool(
             getattr(args, "dflash_final_layer_from_last_hidden", False)
         )
+        # Whether last_hidden_states still needs the target's final norm before the
+        # teacher head / the MTP fusion read it. vllm's capture and the offline dump
+        # store the pre-norm final hidden; sglang stores what it feeds its own lm_head,
+        # already through the final norm (Qwen4: the hyper_connection_mixer's output),
+        # so normalizing again there would scale every teacher row twice.
+        self.last_hidden_states_prenorm = bool(
+            getattr(args, "last_hidden_states_prenorm", False)
+        )
         self.block_size = getattr(args, "dflash_block_size", 16)
         self.num_anchors = getattr(args, "dflash_num_anchors", 512)
         self.loss_decay_gamma = getattr(args, "dflash_loss_decay_gamma", 7.0)
@@ -937,6 +945,25 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
             raise ValueError(
                 "target_lm_head is required but was None. Ensure _init_target_lm_head succeeded."
             )
+        # A pre-norm engine with a missing norm would otherwise train on unnormalized
+        # teacher rows without a word: TargetLMHead leaves ``norm`` as None when the
+        # checkpoint has no norm_key (Qwen4's final norm is the hyper-connection
+        # mixer's, not ``model.norm.weight``), and every reader treats None as
+        # "already normalized". Only a post-norm engine may legitimately have no norm.
+        if (
+            self.last_hidden_states_prenorm
+            and self._target_norm_needed()
+            and getattr(self.target_lm_head, "norm", None) is None
+        ):
+            raise ValueError(
+                "last_hidden_states_prenorm=True means the engine stores the pre-norm final "
+                f"hidden, which the teacher head and the MTP fusion read through the target's "
+                f"final norm, but {target_model_path} provided no norm at "
+                f"norm_key={getattr(self.args, 'norm_key', 'model.norm.weight')!r}. Set "
+                "model.norm_key to the target's real final norm, or set "
+                "inference.last_hidden_states_prenorm=false for an engine that stores the "
+                "post-norm hidden."
+            )
         self.target_lm_head_weight = self.target_lm_head.lm_head.weight
 
         self.prof.on_init_end()
@@ -954,20 +981,25 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         draft_model = getattr(getattr(self, "dflash", None), "draft_model", None)
         return getattr(draft_model, "mtp_fusion", None) is not None
 
-    def _init_target_lm_head(self, target_model_path: str) -> None:
-        from angelspec.models.target.target_utils import TargetLMHead
-
-        # KL/LK distillation needs the target's final RMSNorm to normalise the
-        # (pre-norm) last_hidden_states from mooncake before the lm_head, and the MTP
-        # fusion reads them through it. Skipped for the base CE path (load_norm=False →
-        # norm=None → target_norm=None).
-        load_norm = (
+    def _target_norm_needed(self) -> bool:
+        """Whether anything reads last_hidden_states through the target's final norm."""
+        return bool(
             self._distill_enabled
             or self.l1_loss_alpha > 0
             or self.dflash._extra_distill_needed()
             or (self.args.dflash_opd_enabled and self.args.dflash_opd_backend == "branch_requests")
             or self._mtp_fusion_on()
         )
+
+    def _init_target_lm_head(self, target_model_path: str) -> None:
+        from angelspec.models.target.target_utils import TargetLMHead
+
+        # KL/LK distillation needs the target's final RMSNorm to normalise the
+        # (pre-norm) last_hidden_states from mooncake before the lm_head, and the MTP
+        # fusion reads them through it. Skipped for the base CE path (load_norm=False →
+        # norm=None → target_norm=None), and for an engine that already stores the
+        # post-norm hidden (sglang), where the norm would be applied a second time.
+        load_norm = self.last_hidden_states_prenorm and self._target_norm_needed()
 
         from angelspec.utils.hf_config_registry import register_extra_hf_configs
 

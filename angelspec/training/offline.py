@@ -230,6 +230,12 @@ def configure_model(args, dataset, draft_config, target_config):
     args.dflash_final_layer_from_last_hidden = final_from_last
     args.offline_hidden_size = text_target["hidden_size"]
     args.offline_vocab_size = text_target["vocab_size"]
+    # The dump's final-layer slot is the pre-final-norm hidden (HiddenDataset refuses
+    # a recipe without last_hidden_states_pre_final_norm), so the trainer must put it
+    # through the target's final norm before the teacher head / the MTP fusion read it.
+    # Stated here rather than left to the flat-args default, which keys off the engine
+    # type and would call a manifest run's hidden post-norm.
+    args.last_hidden_states_prenorm = True
     args.target_model_path = str(Path(args.offline_frozen_target_path).resolve())
     args.draft_model_config_obj = draft_config
 

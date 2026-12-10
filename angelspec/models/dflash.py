@@ -1384,17 +1384,29 @@ class DFlashModel(nn.Module):
         """Fuse the anchor with its predecessor's final hidden state within the same document.
 
         USP passes the predecessor rows directly in ``prev_hidden``.
+
+        Fuses each anchor's embedding (its block's slot 0) with the target's final hidden
+        at the anchor's predecessor, the last accepted token. A block whose anchor has no
+        predecessor in its own document gets nothing. ``prev_hidden`` (``[B, n_blocks,
+        D]``) hands over those rows directly, in place of reading them out of the
+        whole-sequence ``last_hidden_states``. Leaves the gates' RMS and the injection's
+        size, relative to the input it lands on in the slot ``gate`` acts on, in
+        ``_mtp_fusion_stats``.
+
+        ``target_norm`` is the target's final norm, and whether it is needed depends on
+        what the engine stored: vLLM's capture and the offline dump hold the pre-norm
+        final hidden, which the MTP layer receives normalized, so the norm is applied
+        here. sglang stores what it feeds its own lm_head -- already through the final
+        norm -- and passes ``None``; normalizing that again would rescale every row.
         """
         self._mtp_fusion_stats = {}
         fusion = getattr(self.draft_model, "mtp_fusion", None)
         if fusion is None:
             return noise_embedding
-        if (last_hidden_states is None and prev_hidden is None) or target_norm is None:
-            missing = "the target norm" if target_norm is None else "last_hidden_states"
+        if last_hidden_states is None and prev_hidden is None:
             raise ValueError(
-                "mtp_fusion reads the target's final hidden at each anchor's predecessor "
-                f"through the target's final norm, but got no {missing}; set "
-                "inference.store_last_hidden_states=true"
+                "mtp_fusion reads the target's final hidden at each anchor's predecessor, "
+                "but got no last_hidden_states; set inference.store_last_hidden_states=true"
             )
         bsz, n_blocks = anchor_positions.shape
         if prev_hidden is None:
@@ -1411,7 +1423,8 @@ class DFlashModel(nn.Module):
                 prev_hidden = torch.gather(
                     last_hidden_states, 1, prev.unsqueeze(-1).expand(-1, -1, dim)
                 )
-            prev_hidden = target_norm(prev_hidden)
+            if target_norm is not None:
+                prev_hidden = target_norm(prev_hidden)
         noise = noise_embedding.view(bsz, n_blocks, self.block_size, -1)
         delta = fusion(noise[:, :, 0], prev_hidden, self.block_size)
         delta = delta * valid[..., None, None].to(delta.dtype)

@@ -710,10 +710,13 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
     if fusion is not None:
         if fusion == "fuse012" and block_size < 3:
             raise ValueError("mtp_fusion='fuse012' requires training.dflash_block_size >= 3")
-        # Under vllm capture last_hidden_states is the pre-norm final hidden, which the
-        # fusion puts through the target's final norm, as vLLM's MTP layer receives it.
-        if getattr(args, "inference_engine_type", "hf") != "vllm":
-            raise NotImplementedError("mtp_fusion needs inference_engine_type=vllm")
+        # The fusion reads last_hidden_states, which only vllm and sglang capture.
+        # What it does with them is the engine's business: vllm stores the pre-norm
+        # final hidden, which the trainer puts through the target's final norm as
+        # vLLM's MTP layer receives it; sglang stores the post-norm hidden its own
+        # lm_head reads (see DFlashTrainer.last_hidden_states_prenorm).
+        if getattr(args, "inference_engine_type", "hf") not in ("vllm", "sgl"):
+            raise NotImplementedError("mtp_fusion needs inference_engine_type in ('vllm', 'sgl')")
         if not getattr(args, "store_last_hidden_states", False):
             raise ValueError(
                 "mtp_fusion reads the target's final hidden state at each anchor's "
