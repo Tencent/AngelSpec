@@ -730,11 +730,21 @@ class DFlashConfig(PretrainedConfig):
                     "Sinkhorn comb vs low-rank mix + inject gate)"
                 )
             if target_hc_init_layers is None:
-                raise ValueError(
-                    "hc_mult > 1 needs target_hc_init_layers: under zero mixes the identical "
-                    "copies the stream starts as never part"
-                )
-            check_mlp_init_layers("target_hc_init_layers", target_hc_init_layers)
+                # DeepSeek-V4.1's mixes must be copied: its Sinkhorn comb starts at zero
+                # when untrained, which would make the identical copies the stream starts
+                # as never part. Qwen4's hyper-connection has no such degenerate start --
+                # its hc_norm weight is zero (the identity) and the mix is a sigmoid-gated
+                # mean of the copies, so a randomly initialized one averages them and
+                # injects the block output at 2*sigmoid(0)=1, i.e. an ordinary residual.
+                # Training from scratch is therefore a valid config; the target's own
+                # mixes remain a warm start to add later.
+                if hc_type != "qwen4":
+                    raise ValueError(
+                        "hc_mult > 1 needs target_hc_init_layers: under zero mixes the "
+                        "identical copies the stream starts as never part"
+                    )
+            else:
+                check_mlp_init_layers("target_hc_init_layers", target_hc_init_layers)
             if int(hc_sinkhorn_iters) < 1 or not float(hc_eps) > 0:
                 raise ValueError(
                     "hc_sinkhorn_iters must be >= 1 and hc_eps > 0, got "
