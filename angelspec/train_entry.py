@@ -439,19 +439,43 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
     kv_layers = getattr(draft_model_config, "target_kv_layers", None)
     if index_layer is not None or kv_layers is not None:
         from angelspec.models.draft.dflash import target_layers_per_draft_layer
-        from angelspec.models.target.target_indexer import (
-            check_target_index_layer,
-            load_target_config,
-        )
-        from angelspec.models.target.target_kv_latent import (
-            check_target_kv_compatible,
-            check_target_kv_layer,
+        from angelspec.models.target.target_indexer import load_target_config
+
+        target_config = load_target_config(args.target_model_path)
+        num_layers = draft_model_config.num_hidden_layers
+
+        from angelspec.models.target.dsv41_target import is_dsv41_target
+        from angelspec.models.target.glm53_target import is_glm53_target
+        from angelspec.models.target.qwen4_target import (
+            check_qwen4_index_layer,
+            is_qwen4_target,
         )
 
+        dsv41 = is_dsv41_target(target_config)
+        glm53 = is_glm53_target(target_config)
+        qwen4 = is_qwen4_target(target_config)
+        if qwen4:
+            from angelspec.models.target.qwen4_kv import (
+                check_target_kv_layer as check_qwen4_kv_layer,
+            )
+        else:
+            from angelspec.models.target.target_indexer import check_target_index_layer
+            from angelspec.models.target.target_kv_latent import (
+                check_target_kv_compatible,
+                check_target_kv_layer,
+            )
+
         field = "target_index_layer" if index_layer is not None else "target_kv_layers"
-        # The layers' attention inputs are read off vLLM's aux capture (see TargetIndexer).
-        if getattr(args, "inference_engine_type", "hf") != "vllm":
-            raise NotImplementedError(f"{field} needs inference_engine_type=vllm")
+        # The layers' attention inputs are read off the engine's aux capture (see
+        # TargetIndexer): vLLM's for every target, sglang's for Qwen4 only, whose aux
+        # capture is the attention's compute input rather than the layer's output
+        # (qwen4_exp._prepare_attn_stage). Other targets under sgl capture the layer
+        # output, which is not what the recompute needs.
+        engine = getattr(args, "inference_engine_type", "hf")
+        if engine != "vllm" and not (engine == "sgl" and qwen4):
+            raise NotImplementedError(
+                f"{field} needs inference_engine_type=vllm, or sgl with a Qwen4 target"
+            )
         if getattr(args, "attention_backend", None) == "usp" and (
             getattr(draft_model_config, "attentive_correction", False)
             or getattr(args, "dflash_attn_diag_blocks", 0)
@@ -461,25 +485,24 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
                 "attentive_correction and dflash_attn_diag/oracle read the target hidden over "
                 "the whole context on one rank; they do not support USP"
             )
-        target_config = load_target_config(args.target_model_path)
-        num_layers = draft_model_config.num_hidden_layers
 
         def owner(layers):
             if isinstance(layers, int):
                 return f"target layer {layers}'s"
             return f"target layers {layers}'"
 
-        from angelspec.models.target.dsv41_target import is_dsv41_target
-        from angelspec.models.target.glm53_target import is_glm53_target
-
-        dsv41 = is_dsv41_target(target_config)
-        glm53 = is_glm53_target(target_config)
         if dsv41:
             _validate_dsv41_target_reuse(args, draft_model_config, target_config)
         if glm53:
             _validate_glm53_target_reuse(args, draft_model_config, target_config)
+        if qwen4:
+            _validate_qwen4_target_reuse(args, draft_model_config, target_config)
         if index_layer is not None:
-            if not (dsv41 or glm53):
+            if qwen4:
+                for layer in dict.fromkeys(target_layers_per_draft_layer(index_layer, num_layers)):
+                    if layer is not None:
+                        check_qwen4_index_layer(target_config, layer)
+            elif not (dsv41 or glm53):
                 for layer in dict.fromkeys(target_layers_per_draft_layer(index_layer, num_layers)):
                     if layer is not None:
                         check_target_index_layer(target_config, layer)
@@ -495,15 +518,24 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
         else:
             context = f"context_local_window={window}" if window is not None else "all of it"
         if kv_layers is not None:
-            if not (dsv41 or glm53):
+            if qwen4:
+                # Qwen4 hands over projected K/V, not an MLA latent: there is no
+                # kv_b_proj / qk_rope_head_dim to agree on, and the drafter-vs-target
+                # shape check is the reuse module's own ``mismatch`` at attach time.
+                for layer in dict.fromkeys(target_layers_per_draft_layer(kv_layers, num_layers)):
+                    check_qwen4_kv_layer(target_config, layer)
+                context += f", read as {owner(kv_layers)} own projected K/V"
+            elif not (dsv41 or glm53):
                 for layer in dict.fromkeys(target_layers_per_draft_layer(kv_layers, num_layers)):
                     check_target_kv_layer(target_config, layer)
                     check_target_kv_compatible(target_config, draft_model_config, layer=layer)
-            context += (
-                f", read as {owner(kv_layers)} window latents + their KV source's global latents"
-                if dsv41
-                else f", read as {owner(kv_layers)} own MLA latents"
-            )
+                context += f", read as {owner(kv_layers)} own MLA latents"
+            else:
+                context += (
+                    f", read as {owner(kv_layers)} window latents + their KV source's global latents"
+                    if dsv41
+                    else f", read as {owner(kv_layers)} own MLA latents"
+                )
         logger.info(f"DFlash: context = {context}")
     elif window is not None:
         logger.info(f"DFlash: context_local_window = {window} (context tokens before each anchor)")
@@ -801,6 +833,42 @@ def _validate_glm53_target_reuse(args, draft_model_config, target_config: dict) 
     args.glm53_attention_input_capture = True
     logger.info(
         f"DFlash: GLM-5.3 target reuse reads the attention inputs of target layers {needed}"
+    )
+
+
+def _validate_qwen4_target_reuse(args, draft_model_config, target_config: dict) -> None:
+    """Check that the engine captures the Qwen4 layers whose attention input is reused.
+
+    Unlike the DeepSeek-V4.1 / GLM-5.3 paths this sets no engine flag: sglang's Qwen4
+    capture is always the attention's compute input (``qwen4_exp._prepare_attn_stage``,
+    commit cb8e307022), so there is nothing to switch on. The layer arithmetic is the
+    same as theirs -- reuse layer ``L`` reads what the trainer captures as
+    ``target_layer_id`` ``L - 1`` -- and a miss here would otherwise surface as a
+    KeyError deep inside the first forward.
+    """
+    from angelspec.models.draft.dflash import target_layers_per_draft_layer
+
+    num_layers = draft_model_config.num_hidden_layers
+    needed = sorted(
+        {
+            layer
+            for field in ("target_kv_layers", "target_index_layer")
+            for layer in dict.fromkeys(
+                target_layers_per_draft_layer(getattr(draft_model_config, field, None), num_layers)
+                or []
+            )
+            if layer is not None
+        }
+    )
+    captured = set(getattr(args, "aux_hidden_states_layers", None) or [])
+    missing = [layer - 1 for layer in needed if layer - 1 not in captured]
+    if missing:
+        raise ValueError(
+            f"the Qwen4 target reuse recomputes from the attention inputs of target layers "
+            f"{needed}; target_layer_ids must also hold {missing}"
+        )
+    logger.info(
+        f"DFlash: Qwen4 target reuse reads the attention inputs of target layers {needed}"
     )
 
 
