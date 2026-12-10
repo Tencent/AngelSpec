@@ -121,8 +121,14 @@ class MooncakeMaster(RayActor):
         http_host: str = "0.0.0.0",
         kv_lease_ttl_s: float = 5.0,
         metrics_port: int | None = None,
+        max_attempts: int = 3,
     ) -> dict:
-        """Launch the mooncake master subprocess.
+        """Launch the mooncake master subprocess, retrying on fresh ports.
+
+        The master can also exit(1) about a second after "Serving" with its
+        ports free (seen once in ~35 starts on 2026-12-10, same log as a taken
+        port), so a failed attempt is retried on different ports instead of
+        taking the whole run down.
 
         Args:
             port: gRPC port for mooncake master.
@@ -139,11 +145,53 @@ class MooncakeMaster(RayActor):
 
         Raises:
             FileNotFoundError: If binary is not found.
-            RuntimeError: If process fails to start.
+            RuntimeError: If the process fails to start on every attempt.
         """
         mooncake_bin = resolve_mooncake_master_bin()
         if not os.path.exists(mooncake_bin):
             raise FileNotFoundError(f"mooncake_master binary not found at {mooncake_bin}")
+
+        for attempt in range(1, max_attempts + 1):
+            # The first attempt asks for the requested ports (moved only if
+            # taken). A retry deliberately starts past them, because a port
+            # that just killed the master may still look free.
+            offset = attempt - 1
+            try:
+                return self._start_once(
+                    mooncake_bin,
+                    port + offset,
+                    http_port + offset,
+                    http_host,
+                    kv_lease_ttl_s,
+                    None if metrics_port is None else metrics_port + offset,
+                )
+            except RuntimeError as error:
+                self.shutdown()
+                if attempt == max_attempts:
+                    raise
+                logger.warning(
+                    "mooncake master did not come up (attempt %d/%d): %s; retrying on other ports",
+                    attempt,
+                    max_attempts,
+                    error,
+                )
+        raise RuntimeError("mooncake master failed to start")  # pragma: no cover
+
+    def _start_once(
+        self,
+        mooncake_bin: str,
+        port: int,
+        http_port: int,
+        http_host: str,
+        kv_lease_ttl_s: float,
+        metrics_port: int | None,
+    ) -> dict:
+        """Start the master once on free ports and wait for it to answer.
+
+        The ports are the ones to try; each is moved on only if it is taken.
+        """
+        self._stderr_tail.clear()
+        self._log_threads.clear()
 
         port, http_port, metrics_port = self._resolve_ports(port, http_port, metrics_port)
 

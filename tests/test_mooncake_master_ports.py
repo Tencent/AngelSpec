@@ -9,6 +9,7 @@ way at master.cpp:1741. Both are silent, so the ports are probed up front.
 
 import socket
 import unittest
+from unittest import mock
 
 from angelspec.transfer.mooncake.utils import (
     _DEFAULT_METRICS_PORT,
@@ -175,3 +176,70 @@ class TestLastMasterOutput(unittest.TestCase):
         self.assertLessEqual(len(master._stderr_tail), 40)
         self.assertNotIn("line 0\n", master._last_master_output() + "\n")
         self.assertIn("line 199", master._last_master_output())
+
+
+class TestStartRetries(unittest.TestCase):
+    """A master that exits(1) right after "Serving" is retried on other ports."""
+
+    def _start(self, side_effect, max_attempts=3):
+        master = MooncakeMaster()
+        with mock.patch.object(master, "shutdown") as shutdown, mock.patch.object(
+            master, "_start_once", side_effect=side_effect
+        ) as once:
+            result = None
+            error = None
+            try:
+                result = master.start(50151, 18090, max_attempts=max_attempts)
+            except RuntimeError as e:
+                error = e
+        return result, error, once, shutdown
+
+    def test_first_attempt_succeeds_without_retrying(self):
+        result, error, once, shutdown = self._start([{"master_addr": "h:50151", "metadata_port": 18090}])
+        self.assertIsNone(error)
+        self.assertEqual(result["master_addr"], "h:50151")
+        self.assertEqual(once.call_count, 1)
+        self.assertEqual(once.call_args.args[1:3], (50151, 18090))
+        shutdown.assert_not_called()
+
+    def test_failed_attempts_are_retried_on_other_ports(self):
+        ok = {"master_addr": "h:50153", "metadata_port": 18092}
+        result, error, once, shutdown = self._start(
+            [RuntimeError("died during startup (exit code: 1)"), RuntimeError("again"), ok]
+        )
+        self.assertIsNone(error)
+        self.assertEqual(result, ok)
+        self.assertEqual(once.call_count, 3)
+        self.assertEqual(
+            [c.args[1:3] for c in once.call_args_list],
+            [(50151, 18090), (50152, 18091), (50153, 18092)],
+        )
+        # The dead process is torn down before each retry.
+        self.assertEqual(shutdown.call_count, 2)
+
+    def test_gives_up_after_max_attempts_with_the_last_error(self):
+        last = RuntimeError("third failure")
+        result, error, once, shutdown = self._start(
+            [RuntimeError("first"), RuntimeError("second"), last]
+        )
+        self.assertIsNone(result)
+        self.assertIs(error, last)
+        self.assertEqual(once.call_count, 3)
+        self.assertEqual(shutdown.call_count, 3)
+
+    def test_retry_uses_ports_past_the_requested_ones(self):
+        # A port that just killed the master can still look free, so the retry
+        # must not ask for the requested ports again.
+        master = MooncakeMaster()
+        seen = []
+
+        def fake(bin_path, port, http_port, http_host, kv_lease_ttl_s, metrics_port):
+            seen.append((port, http_port, metrics_port))
+            raise RuntimeError("boom")
+
+        with mock.patch.object(master, "shutdown"), mock.patch.object(
+            master, "_start_once", side_effect=fake
+        ):
+            with self.assertRaises(RuntimeError):
+                master.start(50151, 18090, metrics_port=9103, max_attempts=2)
+        self.assertEqual(seen, [(50151, 18090, 9103), (50152, 18091, 9104)])
