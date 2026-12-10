@@ -60,4 +60,22 @@ def register_extra_hf_configs() -> None:
     except Exception:
         pass
 
+    # Qwen4 checkpoints say "qwen4_moe" / "qwen4_moe_text"; transformers ships the
+    # architecture as "qwen4_exp". Skip whatever is already registered: sglang
+    # registers its own aliases at import, and those resolve the same way.
+    try:
+        from transformers import AutoConfig
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        if "qwen4_moe" not in CONFIG_MAPPING:
+            from angelspec.models.target.configuration_qwen4 import (
+                Qwen4MoeConfig,
+                Qwen4MoeTextConfig,
+            )
+
+            AutoConfig.register("qwen4_moe", Qwen4MoeConfig)
+            AutoConfig.register("qwen4_moe_text", Qwen4MoeTextConfig)
+    except Exception:
+        pass
+
     _hf_configs_registered = True

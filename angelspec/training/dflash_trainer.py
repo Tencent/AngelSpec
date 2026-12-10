@@ -767,11 +767,21 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
             ):
                 from transformers import AutoConfig
 
+                from angelspec.utils.hf_config_registry import (
+                    register_extra_hf_configs,
+                )
+
+                register_extra_hf_configs()
                 target_config = AutoConfig.from_pretrained(
                     target_model_path,
                     trust_remote_code=getattr(self.args, "trust_remote_code", True),
                 )
-                config.target_num_hidden_layers = target_config.num_hidden_layers
+                # A VL wrapper keeps the layer count on its text config (Qwen4
+                # among them), where the top level has none.
+                text_config = getattr(target_config, "text_config", None)
+                config.target_num_hidden_layers = (
+                    text_config if text_config is not None else target_config
+                ).num_hidden_layers
 
             # A complete five-layer HYV4 MoE has 8.34B FFN parameters.  Building
             # rank 0 in fp32 only to copy bf16 target tensors and cast the whole
