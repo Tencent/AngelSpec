@@ -199,6 +199,13 @@ class DFlashConfig(PretrainedConfig):
         # sublayer, the mixes starting as target_hc_init_layers' (zero mixes would keep the
         # copies identical).
         hc_mult: int = 1,
+        # Which hyper-connection maths ``hc_mult > 1`` runs. "dsv41" (the default) is
+        # DeepSeek's mHC: Sinkhorn-normalised doubly-stochastic comb over ``fn`` +
+        # ``scale``/``base``. "qwen4" is Qwen4's low-rank mix + inject gate, which has
+        # neither Sinkhorn nor ``scale``/``base`` and therefore cannot load an mHC
+        # checkpoint (see angelspec/models/draft/qwen4_hc.py). The two are not
+        # interchangeable, so the choice is explicit instead of inferred.
+        hc_type: str = "dsv41",
         hc_sinkhorn_iters: int = 20,
         hc_eps: float = 1e-6,
         target_hc_init_layers: Optional[Union[int, List[int]]] = None,
@@ -712,10 +719,12 @@ class DFlashConfig(PretrainedConfig):
         if isinstance(hc_mult, bool) or not isinstance(hc_mult, int) or hc_mult < 1:
             raise ValueError(f"hc_mult must be a positive int, got {hc_mult!r}")
         if hc_mult > 1:
-            if attention_type not in ("dsv41_mla", "glm53_mla"):
+            if attention_type not in ("dsv41_mla", "glm53_mla") and hc_type != "qwen4":
                 raise ValueError(
                     "hc_mult > 1 is DeepSeek-V4.1's and GLM-5.3's mHC residual; set "
-                    "attention_type 'dsv41_mla' or 'glm53_mla'"
+                    "attention_type 'dsv41_mla' or 'glm53_mla' (or hc_type='qwen4' "
+                    "for Qwen4's low-rank hyper-connection, whose maths differ: "
+                    "Sinkhorn comb vs low-rank mix + inject gate)"
                 )
             if target_hc_init_layers is None:
                 raise ValueError(
@@ -731,6 +740,11 @@ class DFlashConfig(PretrainedConfig):
         elif target_hc_init_layers is not None:
             raise ValueError("target_hc_init_layers starts the mHC mixes; set hc_mult > 1")
         self.hc_mult = int(hc_mult)
+        if hc_type not in ("dsv41", "qwen4"):
+            raise ValueError(f"hc_type must be 'dsv41' or 'qwen4', got {hc_type!r}")
+        if hc_type == "qwen4" and hc_mult < 2:
+            raise ValueError("hc_type='qwen4' describes Qwen4's hc residual; set hc_mult > 1")
+        self.hc_type = str(hc_type)
         self.hc_sinkhorn_iters = int(hc_sinkhorn_iters)
         self.hc_eps = float(hc_eps)
         self.target_hc_init_layers = (
@@ -1408,7 +1422,16 @@ class DFlashDecoderLayer(nn.Module):
         self.input_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hc_mult = int(getattr(config, "hc_mult", 1))
-        if self.hc_mult > 1:
+        self.hc_type = str(getattr(config, "hc_type", "dsv41"))
+        if self.hc_mult > 1 and self.hc_type == "qwen4":
+            from angelspec.models.draft.qwen4_hc import Qwen4HyperConnection
+            self.attn_hyper_connection = Qwen4HyperConnection(
+                config.hidden_size, self.hc_mult,
+                getattr(config, "hc_lowrank", 256), float(config.rms_norm_eps))
+            self.ffn_hyper_connection = Qwen4HyperConnection(
+                config.hidden_size, self.hc_mult,
+                getattr(config, "hc_lowrank", 256), float(config.rms_norm_eps))
+        elif self.hc_mult > 1:
             self.hc_sinkhorn_iters = int(config.hc_sinkhorn_iters)
             self.hc_eps = float(config.hc_eps)
             self.hc_norm_eps = float(config.rms_norm_eps)
@@ -1460,6 +1483,18 @@ class DFlashDecoderLayer(nn.Module):
             sparse_kv_indices=sparse_kv_indices,
             **latent_kwargs,
         )
+        if self.hc_mult > 1 and self.hc_type == "qwen4":
+            residual = draft_hidden.flatten(-2)  # [B, L, hc*D]
+            mixed = self.attn_hyper_connection.mix(residual)
+            out = self.self_attn(draft_hidden=self.input_layernorm(mixed), **attention_kwargs)
+            hidden = self.attn_hyper_connection.combine(out, residual)
+            out = self.mlp(self.post_attention_layernorm(self.ffn_hyper_connection.mix(hidden)))
+            hidden = self.ffn_hyper_connection.combine(out, hidden)
+            # The second value is the next layer's attention input, what mHC returns
+            # as hc_pre(hidden, ffn_pre). Qwen4's counterpart is the FFN's mix, which
+            # already collapsed the copies to [B, L, D].
+            return hidden.unflatten(-1, (self.hc_mult, -1)), self.ffn_hyper_connection.mix(hidden)
+
         if self.hc_mult > 1:
             residual = draft_hidden
             attn_pre, attn_post, attn_comb = self._hc_mixes(residual, "attn")

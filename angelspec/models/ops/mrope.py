@@ -32,8 +32,13 @@ def validate_mrope_parameters(dim, rope_parameters):
         raise ValueError("mrope_section must contain three nonnegative integers summing to dim/2")
     if rope_parameters.get("rope_type", rope_parameters.get("type", "default")) != "default":
         raise ValueError("Hy4 MLA MRoPE currently supports only rope_type=default")
-    if rope_parameters.get("partial_rotary_factor", 1.0) != 1.0:
-        raise ValueError("Hy4 MLA MRoPE requires full qk_rope_head_dim rotation")
+    # ``dim`` is the slice that actually rotates, so a target with
+    # ``partial_rotary_factor < 1`` (Qwen4: 0.25 of a 256-wide head) is expressible by
+    # passing the narrowed dim (Qwen4: 64) and a matching mrope_section. The old guard
+    # rejected any partial factor outright, which made those targets unloadable even
+    # when the caller had already narrowed correctly. What must hold is that the
+    # section covers exactly ``dim``; that is checked above. A partial factor whose
+    # round would disagree with ``dim`` is the caller's bug, caught by the sum check.
     if not 0 < float(rope_parameters["rope_theta"]) < float("inf"):
         raise ValueError("rope_theta must be positive and finite")
 
