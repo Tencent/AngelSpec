@@ -95,7 +95,10 @@ class Qwen4TargetIndexer:
         self.indexer = indexer
         self.layer = int(layer)
         self.topk = int(topk)
-        self.input_layers = (max(0, self.layer - 1),)
+        # The target layer whose attention input the indexer scores: its own. The
+        # drafter's ``_index_target_inputs`` takes target layer numbers and looks the
+        # capture up as ``target_layer_id = layer - 1``.
+        self.input_layers = (self.layer,)
 
     def candidate_indices(
         self,
@@ -186,26 +189,25 @@ class Qwen4TargetReuse(nn.Module):
         ]
 
     def kv_inputs(self, layer: int) -> Tuple[int, ...]:
-        # Qwen4 K/V at layer L is projected from layer L's own input, i.e. L-1's output.
-        return (max(0, int(layer) - 1),)
+        # Qwen4 K/V at layer L is projected from layer L's own attention input, which
+        # the trainer captures as target_layer_id L - 1's output.
+        return (int(layer),)
 
     def index_inputs(self, layer: int) -> Tuple[int, ...]:
-        return (max(0, int(layer) - 1),)
+        return (int(layer),)
 
     def draft_mismatch(self, attn: nn.Module) -> Optional[str]:
         """Why ``attn`` cannot consume these K/V as its context, else None.
 
-        The drafter's attention must run Qwen4's GQA shape: same KV head count, head
-        width and partial-rotary width. A plain GQA or an MLA drafter does not.
+        Each :class:`Qwen4TargetKV` answers for its own layer, which is what the
+        drafter's ``_target_latent_mismatch`` asks. A drafter that never attaches
+        KV modules (index share only) gets the answer of the first KV layer, or None
+        when there is none.
         """
-        want = (self.kv_modules()[0].num_kv_heads, self.kv_modules()[0].head_dim)
-        got = (getattr(attn, "num_kv_heads", None), getattr(attn, "head_dim", None))
-        if got != want:
-            return f"(num_kv_heads, head_dim) {want} vs the drafter's {got}"
-        rope = (self.kv_modules()[0].rotary_dim, getattr(attn, "rotary_dim", None))
-        if rope[1] is not None and rope[0] != rope[1]:
-            return f"partial rotary width {rope[0]} vs the drafter's {rope[1]}"
-        return None
+        modules = self.kv_modules()
+        if not modules:
+            return None
+        return modules[0].mismatch(attn)
 
 
 class _Qwen4IndexerHolder(nn.Module):

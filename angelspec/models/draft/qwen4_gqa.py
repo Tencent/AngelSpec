@@ -241,9 +241,11 @@ class Qwen4GQAAttention(nn.Module):
         ``context_kv`` ``(k, v)``, each ``[B, n_kv, L_ctx, head_dim]``, supplies the
         context half already projected and rotated — that is the KV Share path, where
         :class:`angelspec.models.target.qwen4_kv.Qwen4TargetKV` produced them from the
-        target's own layer. When given, ``context_hidden`` is ignored for K/V (it is
-        only the same tensor used to size the masks). When ``None``, K/V are projected
-        from ``context_hidden`` here, as the plain GQA baseline does.
+        target's own layer. When given, ``context_hidden`` is not read at all and may
+        be ``None`` (a drafter with ``target_kv_layers`` builds no context feature):
+        the context length comes from the K/V, which span the whole sequence, so this
+        path is the same with and without USP. When ``context_kv`` is ``None``, K/V
+        are projected from ``context_hidden`` here, as the plain GQA baseline does.
         """
         if sparse_kv_indices is not None:
             raise ValueError(
@@ -251,8 +253,22 @@ class Qwen4GQAAttention(nn.Module):
                 "is for MLA on a DSA kernel backend"
             )
         bsz, draft_len, _ = draft_hidden.shape
-        ctx_len = context_hidden.shape[1]
-        usp = full_ctx_len is not None and full_ctx_len != ctx_len
+        if context_kv is not None:
+            if context_hidden is not None:
+                raise ValueError(
+                    "context_kv replaces context_hidden; pass one or the other"
+                )
+            ctx_len = int(context_kv[0].shape[2])
+            if full_ctx_len is not None and ctx_len != int(full_ctx_len):
+                raise ValueError(
+                    f"context_kv spans {ctx_len} positions but the context has "
+                    f"{full_ctx_len}"
+                )
+        else:
+            if context_hidden is None:
+                raise ValueError("context_hidden is required when context_kv is not given")
+            ctx_len = context_hidden.shape[1]
+        usp = context_kv is None and full_ctx_len is not None and full_ctx_len != ctx_len
         if usp:
             self._ensure_usp()
             usp = self._usp_size > 1
@@ -265,17 +281,15 @@ class Qwen4GQAAttention(nn.Module):
         k_draft = self.k_norm(k_draft).transpose(1, 2)
         v_draft = v_draft.view(bsz, draft_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
-        rope_len = int(full_position_ids.max().item()) + 1 if full_position_ids.numel() else 1
-        total_len = ctx_len + draft_len
-        cos, sin = self.rotary_emb(max(rope_len, total_len), device=q.device)
-
-        cos_q = cos[draft_position_ids].unsqueeze(1)
-        sin_q = sin[draft_position_ids].unsqueeze(1)
-        q = self.rotary_emb.apply(q, cos_q, sin_q)
-
         if context_kv is not None:
-            # KV Share: the target already normalized and rotated these.
+            # KV Share: the target already normalized and rotated these. Only the
+            # draft half needs the rotary table, so it is sized from its positions
+            # (context positions belong to the target's RoPE, not this one).
+            rope_len = int(draft_position_ids.max().item()) + 1 if draft_position_ids.numel() else 1
+            cos, sin = self.rotary_emb(max(rope_len, draft_len), device=q.device)
+            q = self.rotary_emb.apply(
+                q, cos[draft_position_ids].unsqueeze(1), sin[draft_position_ids].unsqueeze(1)
+            )
             k_ctx, v_ctx = context_kv
             want = (bsz, self.num_kv_heads, ctx_len, self.head_dim)
             if tuple(k_ctx.shape) != want or tuple(v_ctx.shape) != want:
@@ -284,6 +298,13 @@ class Qwen4GQAAttention(nn.Module):
                     f"expected both {want}"
                 )
         else:
+            full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
+            rope_len = int(full_position_ids.max().item()) + 1 if full_position_ids.numel() else 1
+            total_len = ctx_len + draft_len
+            cos, sin = self.rotary_emb(max(rope_len, total_len), device=q.device)
+            q = self.rotary_emb.apply(
+                q, cos[draft_position_ids].unsqueeze(1), sin[draft_position_ids].unsqueeze(1)
+            )
             k_ctx = self.k_proj(context_hidden)
             v_ctx = self.v_proj(context_hidden)
             k_ctx = k_ctx.view(bsz, ctx_len, self.num_kv_heads, self.head_dim)
@@ -298,6 +319,10 @@ class Qwen4GQAAttention(nn.Module):
         sin_k = sin[draft_position_ids].unsqueeze(1)
         k_draft = self.rotary_emb.apply(k_draft, cos_k, sin_k)
 
+        # The shared K/V come from the frozen target module, which may sit in another
+        # dtype than the drafter's activations (the MLA path casts its latent too).
+        k_ctx = k_ctx.to(k_draft.dtype)
+        v_ctx = v_ctx.to(v_draft.dtype)
         k = torch.cat([k_ctx, k_draft], dim=2)
         v = torch.cat([v_ctx, v_draft], dim=2)
 

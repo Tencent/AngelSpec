@@ -40,21 +40,24 @@ flat latent. A drafter using it must set ``attention_type="qwen4_gqa"`` and must
 **not** also project its own context K/V (that is what ``target_kv_layers`` opts out
 of for MLA).
 
-Only three tensors are loaded, and only three parameters exist:
+Three tensors are loaded, and three parameters exist:
 
-    input_layernorm.weight   (Qwen4's per-layer pre-attention norm)
     k_proj.weight
     v_proj.weight
     k_norm.weight
 
-The per-layer attention norm is Qwen4's ``attn_hyper_connection.hc_norm`` applied to
-its own branch, but for a frozen KV read the source is the layer's input norm; see
-``_resolve_input_norm_key`` for which checkpoint key that maps to per Qwen4 variant.
+There is no input norm to load. Qwen4's decoder layers have no ``input_layernorm``
+(sglang deletes it: "the gated reads normalize the streams themselves"), so the
+attention's projections consume the hyper-connection's mixed output directly — which
+is exactly the tensor sglang's aux capture now hands the trainer
+(``qwen4_exp.py``: capture the attention's compute input). ``kv`` therefore projects
+``hidden`` as is; normalizing it first would read a different K/V than the target's.
 """
 
 from typing import Optional
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from angelspec.models.draft.qwen4_hc import Qwen4GemmaRMSNorm
@@ -111,6 +114,10 @@ class Qwen4TargetKV(nn.Module):
         check_target_kv_layer(config, layer)
         text = _text_config(config)
         self.layer = int(layer)
+        # The captured hidden this layer's K/V is projected from: layer L's attention
+        # input, which the trainer captures as target_layer_id L - 1's output. The
+        # drafter's ``_index_target_inputs`` takes target layer numbers and subtracts 1.
+        self.input_layers = (self.layer,)
         self.num_kv_heads = int(text["num_key_value_heads"])
         self.head_dim = int(text.get("head_dim", text["hidden_size"] // text["num_attention_heads"]))
         self.hidden_size = int(text["hidden_size"])
@@ -149,6 +156,32 @@ class Qwen4TargetKV(nn.Module):
             self, model_path, self.layer, _CHECKPOINT_KEYS, "k_proj.weight",
         )
 
+    def mismatch(self, attn: nn.Module) -> Optional[str]:
+        """Why ``attn`` cannot consume this K/V as its context, else None.
+
+        Unlike an MLA latent there is nothing here for the drafter to expand: it
+        reads these keys with its own RoPE'd queries, so its GQA shape, its partial
+        rotary width and its frequencies must all be the target's. ``Qwen4TargetReuse``
+        answers through this.
+        """
+        want = (self.num_kv_heads, self.head_dim)
+        got = (getattr(attn, "num_kv_heads", None), getattr(attn, "head_dim", None))
+        if got != want:
+            return f"(num_kv_heads, head_dim) {want} vs the drafter's {got}"
+        draft_rotary = getattr(attn, "rotary_dim", None)
+        if draft_rotary is not None and draft_rotary != self.rotary_dim:
+            return f"partial rotary width {self.rotary_dim} vs the drafter's {draft_rotary}"
+        draft_inv_freq = getattr(getattr(attn, "rotary_emb", None), "inv_freq", None)
+        # rtol: the drafter's rotary buffers may have been cast to bf16 with its weights.
+        if draft_inv_freq is not None and not torch.allclose(
+            self.rotary_emb.inv_freq.float().cpu(),
+            draft_inv_freq.float().cpu(),
+            rtol=1e-2,
+            atol=0.0,
+        ):
+            return "the RoPE frequencies (rope_theta) differ"
+        return None
+
     @torch.no_grad()
     def kv(
         self,
@@ -156,11 +189,14 @@ class Qwen4TargetKV(nn.Module):
         input_ids: torch.Tensor,
         ctx_doc_ids: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        sp_group=None,
     ):
         """``(k, v)`` each ``[B, n_kv_heads, L, head_dim]``.
 
-        ``hidden`` is the target hidden entering layer ``layer`` (captured at the
-        drafter's ``target_layer_id``, i.e. ``layer - 1`` output).
+        ``hidden`` is the target layer ``layer``'s attention compute input (captured
+        at the drafter's ``target_layer_id``, i.e. ``layer - 1`` output). With
+        ``sp_group`` it is this rank's contiguous ``[B, L / sp, D]`` shard, whose K/V
+        come back for the shard only; the caller gathers them along the sequence.
         """
         bsz, seq_len, _ = hidden.shape
         h = hidden.to(self.k_proj.weight.dtype)
@@ -169,6 +205,15 @@ class Qwen4TargetKV(nn.Module):
         k = self.k_norm(k)
 
         positions = target_positions(input_ids, self._position_recipe, ctx_doc_ids, position_ids)
+        if sp_group is not None:
+            world, rank = dist.get_world_size(sp_group), dist.get_rank(sp_group)
+            total = input_ids.shape[1]
+            if seq_len * world != total:
+                raise ValueError(
+                    f"hidden is a {seq_len}-position shard, but {total} positions over "
+                    f"{world} ranks need {total / world:g}"
+                )
+            positions = positions[..., rank * seq_len : (rank + 1) * seq_len]
         cos, sin = target_cos_sin(self.rotary_emb, self._position_recipe, positions, seq_len)
         k = self._rope(k, cos, sin)
         return k.transpose(1, 2), v.transpose(1, 2)

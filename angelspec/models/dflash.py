@@ -1032,12 +1032,15 @@ class DFlashModel(nn.Module):
         ctx_doc_ids: Optional[torch.Tensor],
         position_ids: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
-        """Each draft layer's context latent, its target layer's own (``target_kv_layers``).
+        """Each draft layer's context keys/values, its target layer's own (``target_kv_layers``).
 
-        ``[B, L, kv_lora_rank + qk_rope_head_dim]`` per layer over the whole sequence;
-        layers reading the same target layer share one tensor. Under USP
-        ``hidden_states_list`` is this rank's context shard: each rank projects its own
-        positions and the latents are gathered, so every rank's anchors can read any key.
+        An MLA target hands over a ``[B, L, kv_lora_rank + qk_rope_head_dim]`` latent per
+        layer; a GQA target (Qwen4) has none to hand over and projects its own instead,
+        giving ``(k, v)`` each ``[B, n_kv_heads, L, head_dim]``. Either way the entry
+        spans the whole sequence and layers reading the same target layer share one.
+        Under USP ``hidden_states_list`` is this rank's context shard: each rank projects
+        its own positions and the keys/values are gathered along the sequence, so every
+        rank's anchors can read any key.
         """
         if not self._target_kv_latent_ref:
             raise RuntimeError(
@@ -1047,34 +1050,64 @@ class DFlashModel(nn.Module):
         sp_group = self.sp_group if self.sp_size > 1 else None
         by_layer = {}
         for module in self._target_kv_latent_ref:
-            latent = module.latents(
-                self._target_inputs(module, hidden_states_list),
-                input_ids,
-                ctx_doc_ids,
-                position_ids=position_ids,
-                sp_group=sp_group,
-            )
-            if sp_group is not None:
-                with torch.no_grad():
-                    latent = all_gather_seq(latent.unsqueeze(1), sp_group).squeeze(1)
-            by_layer[module.layer] = latent
+            inputs = self._target_inputs(module, hidden_states_list)
+            if hasattr(module, "latents"):
+                context = module.latents(
+                    inputs,
+                    input_ids,
+                    ctx_doc_ids,
+                    position_ids=position_ids,
+                    sp_group=sp_group,
+                )
+                if sp_group is not None:
+                    with torch.no_grad():
+                        # [B, L_shard, W] -> [B, 1, L_shard, W]: the gather runs on dim 2.
+                        context = all_gather_seq(context.unsqueeze(1), sp_group).squeeze(1)
+            else:
+                # Projected K/V are head-major, so dim 2 is already the sequence.
+                k, v = module.kv(
+                    inputs[0],
+                    input_ids,
+                    ctx_doc_ids,
+                    position_ids=position_ids,
+                    sp_group=sp_group,
+                )
+                if sp_group is not None:
+                    with torch.no_grad():
+                        k = all_gather_seq(k, sp_group)
+                        v = all_gather_seq(v, sp_group)
+                context = (k, v)
+            by_layer[module.layer] = context
         if not self._target_kv_logged:
             self._target_kv_logged = True
             if not dist.is_initialized() or dist.get_rank() == 0:
-                rank = self._target_kv_latent_ref[0].kv_lora_rank
-                rms = " ".join(
-                    f"{layer}={latent[..., :rank].float().pow(2).mean().sqrt():.3f}"
-                    + (
-                        f"/{latent[..., rank:].float().pow(2).mean().sqrt():.3f}"
-                        if latent.shape[-1] > rank
-                        else ""
+                first = by_layer[self.target_kv_layers[0]]
+                if isinstance(first, tuple):
+                    rms = " ".join(
+                        f"{layer}={context[0].float().pow(2).mean().sqrt():.3f}"
+                        f"/{context[1].float().pow(2).mean().sqrt():.3f}"
+                        for layer, context in by_layer.items()
                     )
-                    for layer, latent in by_layer.items()
-                )
-                logger.info(
-                    f"[target kv] draft layers read target layers {self.target_kv_layers}' MLA "
-                    f"latents as their context KV; latent / k_pe RMS per target layer: {rms}"
-                )
+                    logger.info(
+                        f"[target kv] draft layers read target layers {self.target_kv_layers}' "
+                        f"own projected K/V as their context KV; k / v RMS per target layer: {rms}"
+                    )
+                else:
+                    rank = self._target_kv_latent_ref[0].kv_lora_rank
+                    rms = " ".join(
+                        f"{layer}={latent[..., :rank].float().pow(2).mean().sqrt():.3f}"
+                        + (
+                            f"/{latent[..., rank:].float().pow(2).mean().sqrt():.3f}"
+                            if latent.shape[-1] > rank
+                            else ""
+                        )
+                        for layer, latent in by_layer.items()
+                    )
+                    logger.info(
+                        f"[target kv] draft layers read target layers {self.target_kv_layers}' "
+                        f"MLA latents as their context KV; latent / k_pe RMS per target layer: "
+                        f"{rms}"
+                    )
         return [by_layer[layer] for layer in self.target_kv_layers]
 
     def _usp_pad(
@@ -1740,12 +1773,17 @@ class DFlashModel(nn.Module):
             draft_kwargs["sparse_kv_indices"] = sparse_kv_indices
         probe = None
         if self.target_kv_layers is not None:
-            draft_kwargs["context_latents"] = self._target_kv_context(
+            context = self._target_kv_context(
                 input_ids,
                 context_hidden_list,
                 ctx_doc_ids,
                 position_ids=base_position_ids if self.uses_mrope else None,
             )
+            # An MLA target hands over latents, a GQA one projected K/V; the drafter's
+            # attention takes one or the other under different argument names.
+            draft_kwargs[
+                "context_kvs" if isinstance(context[0], tuple) else "context_latents"
+            ] = context
             probe = self._attn_probe(
                 input_ids,
                 hidden_states_list,

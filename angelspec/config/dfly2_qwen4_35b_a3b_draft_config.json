@@ -58,7 +58,7 @@
         27,
         31
     ],
-    "target_index_topk": 512,
+    "target_index_topk": 2048,
     "target_kv_layers": [
         19,
         27,
