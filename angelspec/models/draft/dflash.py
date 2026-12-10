@@ -451,10 +451,13 @@ class DFlashConfig(PretrainedConfig):
                 )
         if target_kv_layers is not None:
             check_target_layers("target_kv_layers", target_kv_layers)
-            if attention_type not in TARGET_MLA_ROPE_DIMS:
+            # MLA targets hand over a compressed latent; Qwen4 hands over already
+            # projected K/V (no latent to compress, see target/qwen4_kv.py), which is
+            # the one non-MLA family this field supports.
+            if attention_type not in TARGET_MLA_ROPE_DIMS and attention_type != "qwen4_gqa":
                 raise ValueError(
-                    "target_kv_layers reuses the target's MLA latent; set "
-                    f"attention_type={_TARGET_MLA_TYPES}"
+                    "target_kv_layers reuses the target's MLA latent (or Qwen4's projected "
+                    f"K/V); set attention_type={_TARGET_MLA_TYPES} or 'qwen4_gqa'"
                 )
             if index_topk is not None:
                 raise ValueError(
@@ -568,10 +571,10 @@ class DFlashConfig(PretrainedConfig):
                         "target_attn_init_layers entries must be target layers in "
                         f"[0, {target_num_hidden_layers}), got {layer!r}"
                     )
-            if attention_type not in TARGET_MLA_ROPE_DIMS:
+            if attention_type not in TARGET_MLA_ROPE_DIMS and attention_type != "qwen4_gqa":
                 raise ValueError(
-                    "target_attn_init_layers copies the target's MLA; set "
-                    f"attention_type={_TARGET_MLA_TYPES}"
+                    "target_attn_init_layers copies the target's attention; set "
+                    f"attention_type={_TARGET_MLA_TYPES} or 'qwen4_gqa'"
                 )
             # DFlashTrainer.init_model applies it to the DFlash backbone's layers
             # (DSparkTrainer defers to it); DFly's layers are not wired for it.
@@ -1419,11 +1422,16 @@ class DFlashDecoderLayer(nn.Module):
                 self.mlp.expert_bias.requires_grad_(True)
         else:
             self.mlp = DFlashMLP(config)
-        self.input_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hc_mult = int(getattr(config, "hc_mult", 1))
         self.hc_type = str(getattr(config, "hc_type", "dsv41"))
         if self.hc_mult > 1 and self.hc_type == "qwen4":
+            # Qwen4's decoder layers carry neither norm: sglang deletes both
+            # ("the gated reads normalize the streams themselves"), so the attention and
+            # the MLP consume the hyper-connection's mixed output directly. Building
+            # them here would add two norms the target has no counterpart for, and a
+            # unit-weight DFlashRMSNorm still rescales every token to unit RMS.
+            self.input_layernorm = None
+            self.post_attention_layernorm = None
             from angelspec.models.draft.qwen4_hc import Qwen4HyperConnection
             self.attn_hyper_connection = Qwen4HyperConnection(
                 config.hidden_size, self.hc_mult,
@@ -1443,6 +1451,11 @@ class DFlashDecoderLayer(nn.Module):
             self.hc_ffn_base = nn.Parameter(torch.zeros(mix))
             self.hc_attn_scale = nn.Parameter(torch.zeros(3))
             self.hc_ffn_scale = nn.Parameter(torch.zeros(3))
+        else:
+            self.input_layernorm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.post_attention_layernorm = DFlashRMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps
+            )
 
     def _hc_mixes(self, h: torch.Tensor, kind: str):
         return hc_mixes(
@@ -1465,13 +1478,21 @@ class DFlashDecoderLayer(nn.Module):
         full_ctx_len: Optional[int] = None,
         sparse_kv_indices: Optional[torch.Tensor] = None,
         context_latent: Optional[torch.Tensor] = None,
+        context_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         return_context_latent: bool = False,
         collapsed: Optional[torch.Tensor] = None,
     ):
         """With ``hc_mult`` > 1, ``draft_hidden`` holds ``[B, L, hc, D]`` mHC copies and
-        ``collapsed`` this layer's attention input; ``return_context_latent`` is hy4 MLA only."""
+        ``collapsed`` this layer's attention input; ``return_context_latent`` is hy4 MLA only.
+
+        ``context_latent`` is an MLA target's compressed latent and ``context_kv`` the
+        already-projected ``(k, v)`` a GQA target hands over (Qwen4, see
+        :mod:`angelspec.models.target.qwen4_kv`); an attention block takes one or the
+        other, never both."""
         # Only the TARGET_MLA_ROPE_DIMS attention blocks take context_latent.
         latent_kwargs = {} if context_latent is None else {"context_latent": context_latent}
+        if context_kv is not None:
+            latent_kwargs["context_kv"] = context_kv
         if return_context_latent:
             latent_kwargs["return_context_latent"] = True
         attention_kwargs = dict(
@@ -1484,16 +1505,21 @@ class DFlashDecoderLayer(nn.Module):
             **latent_kwargs,
         )
         if self.hc_mult > 1 and self.hc_type == "qwen4":
+            # No norm on either side: the mixes' own hc_norm is all Qwen4's layers have.
+            # ``collapsed`` is not read here either -- this layer's attention input is
+            # its own attn mix, as in sglang's ``_attn_mix``.
             residual = draft_hidden.flatten(-2)  # [B, L, hc*D]
-            mixed = self.attn_hyper_connection.mix(residual)
-            out = self.self_attn(draft_hidden=self.input_layernorm(mixed), **attention_kwargs)
+            out = self.self_attn(
+                draft_hidden=self.attn_hyper_connection.mix(residual), **attention_kwargs
+            )
             hidden = self.attn_hyper_connection.combine(out, residual)
-            out = self.mlp(self.post_attention_layernorm(self.ffn_hyper_connection.mix(hidden)))
-            hidden = self.ffn_hyper_connection.combine(out, hidden)
-            # The second value is the next layer's attention input, what mHC returns
-            # as hc_pre(hidden, ffn_pre). Qwen4's counterpart is the FFN's mix, which
-            # already collapsed the copies to [B, L, D].
-            return hidden.unflatten(-1, (self.hc_mult, -1)), self.ffn_hyper_connection.mix(hidden)
+            collapsed = self.ffn_hyper_connection.mix(hidden)
+            hidden = self.ffn_hyper_connection.combine(self.mlp(collapsed), hidden)
+            # The second value is the collapsed stream the stack ends on (what mHC
+            # returns as hc_pre(hidden, ffn_pre)): Qwen4's counterpart is the FFN's
+            # mix, already collapsed to [B, L, D]. It is also this layer's MLP input,
+            # so it is computed once.
+            return hidden.unflatten(-1, (self.hc_mult, -1)), collapsed
 
         if self.hc_mult > 1:
             residual = draft_hidden
@@ -2087,6 +2113,7 @@ class DFlashDraftModel(PreTrainedModel):
         full_ctx_len: Optional[int] = None,
         sparse_kv_indices: Optional[torch.Tensor] = None,
         context_latents: Optional[List[torch.Tensor]] = None,
+        context_kvs: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> torch.Tensor:
         """Forward pass through draft model.
 
@@ -2095,7 +2122,7 @@ class DFlashDraftModel(PreTrainedModel):
                 Ignored if noise_embedding is provided.
             context_feature: [B, ctx_len, D] — projected context from target
                 (local seq shard under USP when ``full_ctx_len`` is set); ``None``
-                with ``context_latents``
+                with ``context_latents`` / ``context_kvs``
             draft_position_ids: [B, draft_len]
             context_position_ids: [B, ctx_len]
             block_mask: FlexAttention BlockMask, or a list with one per layer
@@ -2109,6 +2136,10 @@ class DFlashDraftModel(PreTrainedModel):
             context_latents: one ``[B, ctx_len, kv_lora_rank + qk_rope_head_dim]``
                 context latent per layer, in place of the ones each layer projects
                 from ``context_feature`` (``target_kv_layers``)
+            context_kvs: one ``(k, v)``, each ``[B, n_kv, ctx_len, head_dim]``, per
+                layer: the target's own projected context K/V, which a GQA target
+                shares instead of a latent (Qwen4). Layers reading the same target
+                layer get the same tuple.
 
         Returns:
             hidden_states: [B, draft_len, D] — pre-norm hidden states
@@ -2122,6 +2153,11 @@ class DFlashDraftModel(PreTrainedModel):
 
         lent_latents = {}
         hc_mult = int(getattr(self.config, "hc_mult", 1))
+        if context_latents is not None and context_kvs is not None:
+            raise ValueError(
+                "context_latents (an MLA target's latents) and context_kvs (a GQA "
+                "target's projected K/V) are alternative sources of the context keys"
+            )
         if hc_mult > 1:
             # Equal copies at first, so the first attention reads the block input as is.
             hc_kwargs = {"collapsed": draft_hidden}
@@ -2130,6 +2166,8 @@ class DFlashDraftModel(PreTrainedModel):
             layer_kwargs = {}
             if context_latents is not None:
                 layer_kwargs["context_latent"] = context_latents[index]
+            elif context_kvs is not None:
+                layer_kwargs["context_kv"] = context_kvs[index]
             elif index in self._context_kv_lenders:
                 layer_kwargs["return_context_latent"] = True
             elif self._context_kv_sources is not None and self._context_kv_sources[index] != index:
