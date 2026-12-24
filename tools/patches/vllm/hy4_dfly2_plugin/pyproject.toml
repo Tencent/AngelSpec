@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hy4-dfly2"
+version = "0.1.0"
+description = "vLLM plugin serving the AngelSpec DFly2 drafter for Hy4-flash"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+hy4_dfly2 = "hy4_dfly2:register"
+
+[tool.setuptools]
+packages = ["hy4_dfly2"]
+
+# Mirrors the repository's style for this nested package, which the root configuration
+# does not reach.
+[tool.black]
+line-length = 99
+
+[tool.ruff]
+line-length = 99
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "TID252"]
+ignore = ["E501", "E741"]
+
+[tool.ruff.lint.isort]
+# isort runs from the repository root, where this package is not importable, so it sorts
+# the package's own imports with the third-party ones; keep ruff's view the same.
+known-third-party = ["hy4_dfly2"]

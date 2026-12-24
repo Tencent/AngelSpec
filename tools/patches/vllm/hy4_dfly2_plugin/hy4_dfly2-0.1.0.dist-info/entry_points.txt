@@ -1,0 +1,2 @@
+[vllm.general_plugins]
+hy4_dfly2 = hy4_dfly2:register

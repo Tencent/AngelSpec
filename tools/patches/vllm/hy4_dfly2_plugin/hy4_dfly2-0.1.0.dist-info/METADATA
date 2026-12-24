@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: hy4-dfly2
+Version: 0.1.0
+Summary: vLLM plugin serving the AngelSpec DFly2 drafter of Hy4-flash
