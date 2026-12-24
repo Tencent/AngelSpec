@@ -1,7 +1,10 @@
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 
 from angelspec.inference.engine.mooncake_hidden_states_connector import (
@@ -74,6 +77,138 @@ def test_hy_v4_flash_capture_precedes_the_engram_residual():
     call = model.engram_hash.prepare_hashes_with_output.call_args.args
     assert call[0] is ids and call[1] == "lookback" and call[2] == "layers.0.attn"
     assert tuple(call[3].shape) == (1, 2, 3)
+
+
+def test_flash_serving_without_taps_calls_native_forward():
+    model = _Flash(())
+    model._angelspec_native_forward = mock.Mock(return_value=object())
+    ids, pos, buffers, embeds, history = (object() for _ in range(5))
+    result = _hyv4_flash_inner_forward(model, ids, pos, buffers, embeds, history)
+    assert result is model._angelspec_native_forward.return_value
+    model._angelspec_native_forward.assert_called_once_with(
+        ids, pos, buffers, embeds, lookback_token_ids=history
+    )
+
+
+def test_flash_parity_native_probe_does_not_import_the_connector(monkeypatch):
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    # Simulate a fresh native worker with vLLM installed but no AngelSpec connector.
+    with mock.patch.dict(sys.modules, {MooncakeHiddenStatesConnector.__module__: None}):
+        sys.modules.pop("hy_v4_flash_capture_parity", None)
+        probe = resolve_obj_by_qualname("hy_v4_flash_capture_parity.NativeProbe")
+        assert callable(probe.install_hy4_probe)
+
+
+def test_flash_parity_capture_resolves_the_same_file_connector(monkeypatch):
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    config = KVTransferConfig(
+        kv_connector="AngelSpecFileConnector",
+        kv_connector_module_path="hy_v4_flash_capture_parity",
+        kv_role="kv_producer",
+        kv_buffer_device="cuda",
+    )
+    connector = KVConnectorFactory.get_connector_class(config)
+    assert issubclass(connector, MooncakeHiddenStatesConnector)
+    assert KVConnectorFactory.get_connector_class(config) is connector
+
+
+def test_flash_capture_preserves_fused_carry_rope_and_engram_prefetch():
+    model = _Flash((1, 2, 3))
+    model.uses_fused_ihc = lambda: True
+    model.rotary_embs = [object(), object()]
+    model.config.engram_layer_ids = [3]
+    model.engram_hash = SimpleNamespace(
+        offsets=torch.zeros(1, 3), prepare_hashes_with_output=mock.Mock()
+    )
+    model.engram_metadata_layer = "sparse"
+    model.engram_prefetch_stream = object()
+    model.prepare_engram_lookups = mock.Mock()
+    carries = []
+
+    def fused(positions, hidden, carry):
+        carries.append(carry is not None)
+        stream = _HC().prepare_input(hidden) if carry is None else carry[0] + 1
+        return (stream,)
+
+    for layer in model.layers:
+        layer.forward_ihc_fused = fused
+        layer.hc_mlp_layer = SimpleNamespace(post=lambda stream: stream + 1)
+
+    with mock.patch("vllm.models.hy_v4.common.mrope.set_token_rope") as bind:
+        hidden, aux = _hyv4_flash_inner_forward(model, torch.tensor([1]), torch.zeros(3, 1))
+    assert [c.args[0] for c in bind.call_args_list] == model.rotary_embs
+    assert carries == [False, True, False]
+    assert model.engram_hash.prepare_hashes_with_output.call_args.args[2] == "sparse"
+    model.prepare_engram_lookups.assert_called_once()
+    assert [x.item() for x in aux] == [4, 6, 2080]
+    assert hidden.item() == -2080
+
+
+@pytest.mark.parametrize("layout", ["common", "nvidia"])
+def test_flash_vl_registration_across_vllm_layouts(monkeypatch, layout):
+    import importlib
+
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.interfaces import supports_eagle3
+
+    from angelspec.inference.engine import vllm_runtime_patch as patch
+
+    arch = "HYV4FlashVLForConditionalGeneration"
+    monkeypatch.setattr(patch, "_injected_archs", {"HYV4FlashForCausalLM"})
+    original = importlib.import_module
+
+    def load(name, *args, **kwargs):
+        if name == f"vllm.models.hy_v4_flash.{layout}.vl_model":
+            return SimpleNamespace(**{arch: torch.nn.Module})
+        if name.startswith("vllm.models.hy_v4_flash."):
+            raise ModuleNotFoundError(name=name)
+        return original(name, *args, **kwargs)
+
+    with (
+        mock.patch("importlib.import_module", side_effect=load),
+        mock.patch.object(ModelRegistry, "register_model") as register,
+    ):
+        assert patch.apply_eagle3_mixin(arch)
+        assert patch.apply_eagle3_mixin(arch)
+    register.assert_called_once()
+    assert register.call_args.args[0] == arch
+    assert supports_eagle3(register.call_args.args[1])
+
+
+def test_flash_preflight_checks_vl_not_just_the_text_tower(monkeypatch):
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.interfaces import SupportsEagle3
+
+    from angelspec.inference.engine.vllm_runtime_patch import (
+        require_hy_v4_flash_capture,
+    )
+
+    monkeypatch.setattr("vllm.plugins.load_general_plugins", lambda: None)
+    registered = {
+        "HYV4FlashForCausalLM": SimpleNamespace(load_model_cls=lambda: SupportsEagle3),
+        "HYV4FlashVLForConditionalGeneration": SimpleNamespace(load_model_cls=lambda: object),
+    }
+    monkeypatch.setattr(ModelRegistry, "models", registered)
+    require_hy_v4_flash_capture(multimodal=False)
+    with pytest.raises(RuntimeError, match="HYV4FlashVLForConditionalGeneration"):
+        require_hy_v4_flash_capture(multimodal=True)
+
+
+def test_plain_vllm_plugin_discovery_does_not_patch(monkeypatch):
+    from angelspec.inference.engine import deep_gemm_compat, vllm_runtime_patch
+    from angelspec.inference.factory import _vllm_config_env_vars
+
+    for name in ("ANGELSPEC_VLLM_ENGINE_DRIVER", "ANGELSPEC_VLLM_PATCH", "VLLM_PLUGINS"):
+        monkeypatch.delenv(name, raising=False)
+    with mock.patch.object(deep_gemm_compat, "apply_deep_gemm_fp8_fp4_compat") as install:
+        vllm_runtime_patch.apply_all()
+        install.assert_not_called()
+    assert _vllm_config_env_vars(SimpleNamespace())["ANGELSPEC_VLLM_PATCH"] == "1"
 
 
 class _HY4HC:

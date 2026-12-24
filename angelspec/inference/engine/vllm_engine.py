@@ -277,6 +277,7 @@ class VllmEngine(InferenceEngine, RayActor):
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),
         )
+        self._has_vision_config = getattr(_cfg, "vision_config", None) is not None
         _cfg = getattr(_cfg, "text_config", _cfg)
         if getattr(_cfg, "num_hidden_layers", None) is None:
             _cfg = _resolve_lm_text_config(_cfg)
@@ -605,6 +606,11 @@ class VllmEngine(InferenceEngine, RayActor):
                     f"max_num_seqs={inference_batch_size} from inference_batch_size"
                 )
         if one_request_per_step(self.args.target_model_path):
+            from angelspec.inference.engine.vllm_runtime_patch import (
+                require_hy_v4_flash_capture,
+            )
+
+            require_hy_v4_flash_capture(multimodal=self._has_vision_config)
             engine_kwargs["max_num_seqs"] = 1
             logger.info(f"VllmEngine rank {self.rank}: Hy4 flash target, max_num_seqs=1")
 

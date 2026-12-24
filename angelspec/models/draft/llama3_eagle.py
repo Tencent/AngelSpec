@@ -188,7 +188,8 @@ try:
                     function_name,
                     pipeline,
                     args_spec,
-                    False,  # override no_cache=True from Compiler._compile
+                    # CuTe 4.8 omits the key for uncached compilations.
+                    no_cache if module_hash is None else False,
                     *args,
                     **kwargs,
                 )
@@ -237,7 +238,6 @@ try:
                 f"(ANGELSPEC_FLASH_ATTN_OPT_LEVEL / ANGELSPEC_FLASH_ATTN_PTXAS_OPT)"
             )
 
-    _patch_cutlass_compilation()
 
 # A cutlass-dsl / quack version skew (e.g. dsl 4.6 dropped cute.core.ThrMma that
 # quack 0.5 references) raises AttributeError here, not ImportError. FA4 cute is
@@ -1549,6 +1549,12 @@ class LlamaFlashAttentionMasked(LlamaAttention):
         - attention_mask: bool mask [bsz, seq_len] for padding
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Patching on import would also affect vLLM.
+        if _has_cute_dsl:
+            _patch_cutlass_compilation()
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2266,6 +2272,7 @@ def warmup_flash_attention_masked(
     """
     if not _has_cute_dsl or _flash_attn_fwd is None:
         return
+    _patch_cutlass_compilation()
     if device is None:
         device = torch.cuda.current_device()
 
