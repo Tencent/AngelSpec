@@ -74,8 +74,9 @@ f = eh_proj( enorm(E(x_a)) :: hnorm(norm(h_{a-1})) )
 ```
 
 `h_{a-1}` is the target's final hidden state at the last accepted token and `x_a` the anchor.
-`"slot0"` adds `f` to the anchor slot, `"slot1"` to the first predicted slot and `"broadcast"`
-to every slot, each through a gate that starts at zero. `mtp_fusion_init: "target"` copies
+`"slot0"` adds `f` to the anchor slot, `"slot1"` to the next slot and `"broadcast"`
+to every slot. `"fuse012"` uses three independent gates for slots 0, 1 and 2.
+All gates start at zero. `mtp_fusion_init: "target"` copies
 `eh_proj` / `enorm` / `hnorm` from the target's MTP layer; `"random"` leaves them at init. The
 fusion needs the vLLM engine with `inference.store_last_hidden_states=true`.
 

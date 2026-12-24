@@ -122,6 +122,11 @@ class EvalEngine(RayActor):
                 raise NotImplementedError(
                     "DFlash MRoPE serving needs an aligned backend; training support alone is insufficient"
                 )
+            if config.get("sample_from_anchor"):
+                raise NotImplementedError(
+                    "sample_from_anchor drafts from the anchor slot; the vLLM DFlash "
+                    "adapter serves slots 1..block_size-1 only"
+                )
         if method == "mtp":
             # For hy_v3 MTP, the served dir IS the target dir with the MTP
             # layer spliced in; vLLM auto-detects hy_v3_mtp. The draft_path here is

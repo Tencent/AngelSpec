@@ -232,18 +232,23 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
     def _sp_rank(self) -> int:
         return dist.get_rank(self.sp_group) if self.sp_group is not None else 0
 
+    def _teacher_label_shift(self) -> int:
+        return int(getattr(getattr(self, "dflash", None), "_label_shift", 0))
+
     def _gather_teacher_rows(
         self,
         last_hidden_states: torch.Tensor,
         local_anchors: torch.Tensor,
+        label_shift: int = 0,
     ) -> torch.Tensor:
         if last_hidden_states.dim() != 3:
             raise ValueError(
                 "Expected last_hidden_states shape [B, S, D], "
                 f"got {tuple(last_hidden_states.shape)}"
             )
+        width = self.block_size + int(label_shift)
         offsets = torch.arange(
-            self.block_size,
+            width,
             device=last_hidden_states.device,
             dtype=torch.long,
         ).view(1, 1, -1)
@@ -269,6 +274,7 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         local_last_hidden_states: torch.Tensor,
         global_anchors: torch.Tensor,
         padded_seq_len: int,
+        label_shift: int = 0,
     ) -> torch.Tensor:
         if local_last_hidden_states.dim() != 3:
             raise ValueError(
@@ -289,7 +295,8 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
             )
         local_anchor_count = global_anchors.shape[1] // sp_size
         anchors_cpu = global_anchors.detach().cpu()
-        offsets = torch.arange(self.block_size, dtype=torch.long).view(1, 1, 1, -1)
+        width = self.block_size + int(label_shift)
+        offsets = torch.arange(width, dtype=torch.long).view(1, 1, 1, -1)
         requests = torch.stack(
             [anchors_cpu[:, rank::sp_size] for rank in range(sp_size)],
             dim=0,
@@ -338,7 +345,7 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
             ]
         ).to(local_last_hidden_states.device)
         gathered = torch.empty(
-            batch_size * local_anchor_count * self.block_size,
+            batch_size * local_anchor_count * width,
             hidden_size,
             dtype=local_last_hidden_states.dtype,
             device=local_last_hidden_states.device,
@@ -347,7 +354,7 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         return gathered.view(
             batch_size,
             local_anchor_count,
-            self.block_size,
+            width,
             hidden_size,
         )
 
@@ -531,6 +538,30 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
                 f"[Rank 0] draft init: {path} carries an embed_tokens that differs from the "
                 "current target's; keeping the target's"
             )
+        conf_head = getattr(draft_model, "confidence_head", None)
+        lc = getattr(draft_model, "logit_correction", None)
+        if (
+            conf_head is not None
+            and getattr(draft_model, "confidence_head_with_lc", False)
+            and lc is not None
+        ):
+            conf_key = "confidence_head.proj.weight"
+            conf_weight = state.get(conf_key)
+            if (
+                conf_weight is not None
+                and conf_weight.ndim == 2
+                and conf_weight.size(0) == conf_head.proj.weight.size(0)
+                and conf_head.proj.weight.size(1) - conf_weight.size(1) == lc.rank
+            ):
+                state[conf_key] = torch.cat(
+                    [conf_weight, conf_weight.new_zeros(conf_weight.size(0), lc.rank)],
+                    dim=1,
+                )
+                logger.info(
+                    f"[Rank 0] draft init: zero-extended {conf_key} from "
+                    f"{tuple(conf_weight.shape)} to {tuple(state[conf_key].shape)} "
+                    f"(+{lc.rank} cols for confidence_head_with_lc=True)"
+                )
         missing, unexpected = draft_model.load_state_dict(state, strict=False)
         missing = [k for k in missing if k != "embed_tokens.weight"]
         if offline and (missing or unexpected):
@@ -1262,9 +1293,9 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         injected_anchors = None
         injected_keep_mask = None
         teacher_hidden_at_labels = None
+        fusion_prev_hidden = None
         last_hidden_states = None
         fusion_on = self._mtp_fusion_on()
-        # Under USP the MTP fusion reads teacher row 0 (each anchor's predecessor).
         needs_teacher_hidden = (
             self._distill_enabled
             or self.l1_loss_alpha > 0
@@ -1281,26 +1312,32 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
                     padded_seq_len,
                     position_ids=position_ids,
                 )
+                label_shift = self._teacher_label_shift()
                 if sequence_sharded:
                     local_teacher_hidden = (
                         context_last_hidden_states
                         if context_last_hidden_states is not None
                         else raw_last_hidden_states.to(device, non_blocking=True)
                     )
-                    teacher_hidden_at_labels = self._gather_sharded_teacher_rows(
+                    gathered_teacher = self._gather_sharded_teacher_rows(
                         local_teacher_hidden,
                         injected_anchors,
                         padded_seq_len,
+                        label_shift=label_shift,
                     )
                 else:
-                    teacher_hidden_at_labels = self._gather_teacher_rows(
+                    gathered_teacher = self._gather_teacher_rows(
                         raw_last_hidden_states,
                         local_anchors,
+                        label_shift=label_shift,
                     )
-                teacher_hidden_at_labels = teacher_hidden_at_labels.to(
+                gathered_teacher = gathered_teacher.to(
                     device,
                     non_blocking=True,
                 )
+                # MTP always reads anchor - 1; only the teacher labels shift.
+                fusion_prev_hidden = gathered_teacher[:, :, 0]
+                teacher_hidden_at_labels = gathered_teacher[:, :, label_shift:]
             else:
                 last_hidden_states = raw_last_hidden_states.to(device, non_blocking=True)
         if (
@@ -1338,6 +1375,7 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
             lm_head_weight=self.target_lm_head_weight,
             last_hidden_states=last_hidden_states,
             teacher_hidden_at_labels=teacher_hidden_at_labels,
+            fusion_prev_hidden=fusion_prev_hidden,
             target_norm=target_norm,
             ctx_doc_ids=ctx_doc_ids,
             base_position_ids=base_position_ids,
