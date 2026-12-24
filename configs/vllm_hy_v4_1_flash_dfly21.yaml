@@ -1,0 +1,78 @@
+# Hy4.1 flash BF16 smoke run: one TP8 inference replica and eight training ranks.
+model:
+  target_model_path: ${oc.env:HY41_FLASH_TARGET_MODEL}
+  draft_model_config: angelspec/config/dfly21_hy_v4_1_flash_draft_config.json
+  trust_remote_code: true
+
+dataset:
+  train_data_path: ${oc.env:HY41_FLASH_TRAIN_DATA,../examples/data/sample_conversations.jsonl}
+  chat_template: hy4-think
+  prompt_key: conversations
+  min_loss_tokens: 32
+  num_proc: 2
+
+training:
+  training_num_nodes: 1
+  training_num_gpus_per_node: 8
+  attention_backend: flex_attention
+  fsdp_strategy: FULL_SHARD
+  micro_batch_size: 1
+  draft_accumulation_steps: 1
+  max_concurrent_batches: 1
+  max_seq_length: 4096
+  num_epochs: 1
+  num_train_steps: 2
+  distributed_timeout_minutes: 30
+  optimizer_type: adamw
+  learning_rate: 3.0e-5
+  min_lr: 1.0e-6
+  warmup_ratio: 0.0
+  save_interval: 0
+  # The anchor predicts, so all seven slots train. The serving block includes a bonus token.
+  dflash_block_size: 7
+  dflash_num_anchors: 64
+  dflash_causal_attn: true
+  dflash_loss_objective: dpace
+  dflash_dpace_alpha: 0.5
+  dflash_ce_loss_alpha: 0.0
+  dflash_lk_loss_weight: 1.0
+  dflash_lk_loss_type: hybrid
+  dspark_confidence_head_alpha: 1.0
+
+inference:
+  inference_engine_type: vllm
+  inference_num_gpus: 8
+  inference_num_gpus_per_engine: 8
+  inference_num_gpus_per_node: 8
+  inference_batch_size: 1
+  store_last_hidden_states: true
+  last_hidden_states_prenorm: true
+  max_sample_pool_size: 64
+  max_sample_pool_bytes: 16GB
+  inference_buffer_threshold: 8
+  vllm:
+    tp_size: 8
+    mem_fraction_static: 0.85
+    init_timeout: 1800
+    enable_multimodal: true
+    mm_processor_kwargs: {min_pixels: 4096, max_pixels: 4194304}
+    limit_mm_per_prompt: {image: 128, video: 8}
+    extra_args:
+      async_scheduling: false
+      block_size: 64
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 4096
+      enforce_eager: true
+      kernel_config: {moe_backend: triton}
+      engram_config: {cpu_offload: false}
+
+mooncake:
+  protocol: tcp
+  global_segment_size: 32GB
+  local_buffer_size: 2GB
+  kv_lease_ttl_s: 3600
+
+output_dir: ${oc.env:ANGELSPEC_RUN_DIR}/dfly21
+cache_dir: ${oc.env:ANGELSPEC_RUN_DIR}/cache
+logging:
+  report_to: none
