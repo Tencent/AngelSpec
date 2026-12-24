@@ -63,6 +63,14 @@ They also need a vLLM that serves the target. vLLM 0.34.0 serves Hy4, DeepSeek-V
 GLM-5.3-Flash; Hy4 flash needs a later build from vLLM's main branch. These recipes are
 tested with vLLM at commit `5790aa815`.
 
+**Hy4.1 flash** needs the newer vLLM build pinned in the
+[BF16 example](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-1-flash-dfly21).
+Use the same environment on both Ray nodes.
+
+Training enables `angelspec_eagle3` automatically. For standalone hidden-state extraction,
+set `ANGELSPEC_VLLM_PATCH=1` before importing vLLM. If you use a `VLLM_PLUGINS` allowlist,
+include `angelspec_eagle3`. Ordinary serving leaves the plugin inactive by default.
+
 TileLang compiles its kernels on first use. If it picks up an `nvcc` whose version differs
 from the CUDA headers it compiles against (for example a pip-installed `nvcc`), point it at
 the system toolkit:

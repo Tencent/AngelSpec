@@ -4,12 +4,13 @@ End-to-end training examples organized by target model and scale. Each correspon
 directory under [`examples/`](https://github.com/Tencent/AngelSpec/tree/main/examples) with a
 `run.sh` script.
 
-## Multi-Node (Hy4 and Hy4 flash)
+## Multi-Node (Hy4 family)
 
 | Example | Architecture | Mode | Released Model |
 |---------|-------------|------|----------------|
 | [hy-v4-dfly2](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-dfly2) | DFly2 | From scratch | Ships with Hy4 |
 | [hy-v4-flash-dfly2](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-flash-dfly2) | DFly2 | From scratch | Ships with Hy4 flash |
+| [hy-v4-1-flash-dfly21](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-1-flash-dfly21) | DFly2.1 | From scratch | Ships with Hy4.1 flash (BF16) |
 
 ## Single-Node (Qwen3-8B)
 
