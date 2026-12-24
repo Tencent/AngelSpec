@@ -25,8 +25,8 @@ target's own attention state:
 
 The draft attention follows the target's: Hy4's gated MLA with a learnable sink (`mla`),
 DeepSeek-V4.1's latent MQA with mHC residuals (`dsv41_mla`, `hc_mult: 4`), and GLM-5.3's
-NoPE MLA (`glm53_mla`), which trains with `dflash_causal_attn` since its scores carry no
-positions.
+NoPE MLA with mHC residuals (`glm53_mla`, `hc_mult: 4`), which trains with
+`dflash_causal_attn` since its scores carry no positions.
 
 ## Configuration and training
 

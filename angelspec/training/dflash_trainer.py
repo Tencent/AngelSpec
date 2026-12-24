@@ -34,6 +34,7 @@ import torch.distributed as dist
 from angelspec.models.dflash import DFlashModel
 from angelspec.models.draft.dflash import (
     DFlashDraftModel,
+    fuse_moe_experts,
     target_layers_per_draft_layer,
 )
 from angelspec.training import checkpoint
@@ -396,10 +397,10 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         init_layers = getattr(draft_model.config, "target_hc_init_layers", None)
         if init_layers is None:
             return
-        from angelspec.models.target.dsv41_target import init_hc_from_dsv41_target
+        from angelspec.models.target.dsv41_target import init_hc_from_target
 
         layers = target_layers_per_draft_layer(init_layers, len(draft_model.layers))
-        init_hc_from_dsv41_target(draft_model, target_model_path, layers)
+        init_hc_from_target(draft_model, target_model_path, layers)
         logger.info(f"[Rank 0] draft mHC mixes initialized from target layers {layers}")
 
     def _init_draft_mlp_from_target(self, draft_model, target_model_path: str) -> None:
@@ -470,8 +471,9 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
         drafter's keys the load left at init, or ``None`` without a ``draft_init_path``.
 
         An HF-style directory of the drafter's OWN weights — a previous run
-        exported by ``tools/convert_to_hf.py`` (safetensors), or an ``hf_final``
-        dir written by ``save_draft_model_for_serving`` (.bin).
+        exported by ``tools/convert_to_hf.py`` (safetensors), an ``hf_final``
+        dir written by ``save_draft_model_for_serving`` (.bin), or a released
+        drafter whose keys sit under ``model.`` with its MoE stored per expert.
         Distinct from ``load_path``, which is a DCP training checkpoint
         (step + optimizer + LR).
 
@@ -513,6 +515,9 @@ class DFlashTrainer(DFlashOPDMixin, Trainer):
                 state.update(load_file(str(path / shard)))
             else:
                 state.update(torch.load(str(path / shard), map_location="cpu", weights_only=True))
+        if state and all(key.startswith("model.") for key in state):
+            state = {key[len("model.") :]: value for key, value in state.items()}
+        state = fuse_moe_experts(state)
 
         offline = bool(getattr(self.args, "offline_manifest_path", None))
         file_embedding = state.pop("embed_tokens.weight", None)

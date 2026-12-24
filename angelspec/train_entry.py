@@ -584,18 +584,21 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
     if hc_init_layers is not None:
         from angelspec.models.draft.dflash import target_layers_per_draft_layer
         from angelspec.models.target.dsv41_target import (
-            check_dsv41_hc_init_compatible,
+            check_hc_init_compatible,
             is_dsv41_target,
         )
+        from angelspec.models.target.glm53_target import is_glm53_target
         from angelspec.models.target.target_indexer import load_target_config
 
         target_config = load_target_config(args.target_model_path)
         layers = target_layers_per_draft_layer(
             hc_init_layers, draft_model_config.num_hidden_layers
         )
-        if not is_dsv41_target(target_config):
-            raise ValueError("target_hc_init_layers copies DeepSeek-V4.1's mHC mixes")
-        check_dsv41_hc_init_compatible(target_config, draft_model_config, layers)
+        if not (is_dsv41_target(target_config) or is_glm53_target(target_config)):
+            raise ValueError(
+                "target_hc_init_layers copies the mHC mixes of a DeepSeek-V4.1 or GLM-5.3 target"
+            )
+        check_hc_init_compatible(target_config, draft_model_config, layers)
         logger.info(
             f"DFlash: {draft_model_config.hc_mult}-copy mHC residual, mixes start from "
             f"target layers {layers}"

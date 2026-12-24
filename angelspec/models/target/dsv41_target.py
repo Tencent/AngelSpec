@@ -205,7 +205,8 @@ def check_dsv41_attn_init_compatible(config: dict, draft_config) -> None:
         )
 
 
-#: Each layer's mHC parameters, as the checkpoint names them under layers.<L>.
+#: Each layer's mHC parameters, as DeepSeek-V4.1 and GLM-5.3 checkpoints name them under
+#: layers.<L>.
 HC_PARAMS = (
     "hc_attn_fn",
     "hc_attn_base",
@@ -216,7 +217,7 @@ HC_PARAMS = (
 )
 
 
-def check_dsv41_hc_init_compatible(config: dict, draft_config, layers: List[int]) -> None:
+def check_hc_init_compatible(config: dict, draft_config, layers: List[int]) -> None:
     text = _text_config(config)
     mismatched = [
         f"{name}: target {text.get(name)!r} vs drafter {getattr(draft_config, name, None)!r}"
@@ -233,12 +234,23 @@ def check_dsv41_hc_init_compatible(config: dict, draft_config, layers: List[int]
         raise ValueError(f"target_hc_init_layers {bad} are not target layers")
 
 
+def _hc_key(weight_map: Dict[str, str], key: str) -> str:
+    """``key`` itself (DeepSeek-V4.1), else the one key ending in ``.key``: GLM-5.3 stores
+    its layers under a prefix such as ``model.language_model.``."""
+    if key in weight_map:
+        return key
+    found = [k for k in weight_map if k.endswith("." + key)]
+    if len(found) != 1:
+        raise KeyError(f"expected exactly one '*{key}' in the checkpoint, found {found}")
+    return found[0]
+
+
 @torch.no_grad()
-def init_hc_from_dsv41_target(draft_model: nn.Module, model_path: str, layers: List[int]) -> None:
+def init_hc_from_target(draft_model: nn.Module, model_path: str, layers: List[int]) -> None:
     reader = _TargetReader(model_path)
     for draft_layer, source in zip(draft_model.layers, layers):
         for name in HC_PARAMS:
-            theirs = reader.tensor(f"layers.{source}.{name}")
+            theirs = reader.tensor(_hc_key(reader.weight_map, f"layers.{source}.{name}"))
             mine = getattr(draft_layer, name)
             if mine.shape != theirs.shape:
                 raise ValueError(
