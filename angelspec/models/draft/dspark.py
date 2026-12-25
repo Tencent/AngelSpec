@@ -30,6 +30,7 @@ class DSparkConfig(DFlashConfig):
         enable_confidence_head: bool = True,
         confidence_head_with_markov: bool = True,
         confidence_on_prenorm_hidden: bool = False,
+        confidence_head_with_lc: bool = False,
         **kwargs,
     ):
         kwargs.setdefault("model_arch", "dspark")
@@ -39,6 +40,7 @@ class DSparkConfig(DFlashConfig):
         self.enable_confidence_head = enable_confidence_head
         self.confidence_head_with_markov = confidence_head_with_markov
         self.confidence_on_prenorm_hidden = confidence_on_prenorm_hidden
+        self.confidence_head_with_lc = bool(confidence_head_with_lc)
 
 
 def dspark_training_key(args, name: str) -> str:
@@ -127,6 +129,7 @@ class DSparkDraftModel(DFlashDraftModel):
         self.confidence_head_with_markov = bool(
             getattr(config, "confidence_head_with_markov", True)
         )
+        self.confidence_head_with_lc = bool(getattr(config, "confidence_head_with_lc", False))
 
         self.markov_head = build_markov_head(config)
 
@@ -139,5 +142,12 @@ class DSparkDraftModel(DFlashDraftModel):
                         "confidence_head_with_markov=True requires a Markov head (markov_rank > 0)."
                     )
                 conf_input_dim += self.markov_rank
+            if self.confidence_head_with_lc:
+                if self.logit_correction is None:
+                    raise ValueError(
+                        "confidence_head_with_lc=True requires a LogitCorrection head "
+                        "(enable_logit_correction=True)."
+                    )
+                conf_input_dim += self.logit_correction.rank
             self.confidence_head = AcceptRatePredictor(conf_input_dim)
         self.confidence_hidden: Optional[torch.Tensor] = None

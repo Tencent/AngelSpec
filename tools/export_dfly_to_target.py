@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack an AngelSpec DFly2 drafter into a Hy4 or Hy4 flash target checkpoint as vLLM
+"""Pack an AngelSpec DFly2 or DFly2.1 drafter into a Hy4-family target checkpoint as vLLM
 serves it: ``model.dfly_layers.*`` tensors, ``dfly_*`` config fields and, for a block-FP8
 target, the drafter's layer projections in the same block-FP8 format.
 
@@ -70,6 +70,35 @@ def dfly_fields(config: dict, block_size=None) -> dict:
         "dfly_mlp_type": "dense",
         "dfly_attn_causal": True,
     }
+    if config.get("mtp_fusion") == "fuse012":
+        fields["dfly_use_mtp_fuse012"] = True
+    if config.get("sample_from_anchor"):
+        fields["dfly_sample_from_anchor"] = True
+    if config.get("enable_logit_correction"):
+        slots = config.get("logit_correction_num_slots")
+        if slots is not None and config.get("sample_from_anchor"):
+            # Training predicts at the anchor. Serving counts one more verification token.
+            if block_size is not None and block_size != slots + 1:
+                raise ValueError(f"{slots} draft slots require --block-size {slots + 1}")
+            block_size = slots + 1
+        fields.update(
+            dfly_enable_logit_correction=True,
+            dfly_logit_correction_rank=config["logit_correction_rank"],
+            dfly_logit_correction_intermediate_size=(
+                config.get("logit_correction_intermediate_size") or config["hidden_size"]
+            ),
+            dfly_logit_correction_num_slots=slots,
+            dfly_confidence_head_with_lc=bool(config.get("confidence_head_with_lc")),
+            dfly_enable_confidence_head=bool(config.get("enable_confidence_head", True)),
+            dfly_hidden_correction_intermediate_size=config.get(
+                "hidden_correction_intermediate_size"
+            ),
+            dfly_attn_post_proj_norm=bool(config.get("attn_post_proj_norm")),
+            dfly_intermediate_size=config["intermediate_size"],
+            dfly_rms_norm_eps=config["rms_norm_eps"],
+            dfly_has_own_lm_head=False,
+            dfly_enable_lm_head_fp32=False,
+        )
     if block_size is not None:
         fields["dfly_block_size"] = block_size
     return fields
@@ -132,6 +161,13 @@ def _tensor_bytes(target: str, weight_map: dict, keys) -> int:
 def export(target: str, draft: str, out: str, fp8=None, block_size=None) -> None:
     """Write ``out``: ``target`` serving ``draft`` as its DFly drafter. ``fp8=None``
     quantizes the projections exactly when the target is block-FP8."""
+    target_root, output_root = os.path.realpath(target), os.path.realpath(out)
+    if os.path.commonpath([target_root, output_root]) == target_root:
+        raise ValueError("Export outside the target checkpoint to avoid recursive links")
+    if os.path.exists(out) and os.listdir(out):
+        raise FileExistsError(
+            "Use an empty export directory; existing links may point to the target"
+        )
     with open(os.path.join(target, "config.json")) as f:
         target_config = json.load(f)
     with open(os.path.join(target, INDEX)) as f:
@@ -144,6 +180,14 @@ def export(target: str, draft: str, out: str, fp8=None, block_size=None) -> None
     scale_dtype = _scale_dtype(target, weight_map)
 
     draft_config, state = load_draft(draft)
+    fields = dfly_fields(draft_config, block_size)
+    if fields.get("dfly_use_mtp_fuse012"):
+        if target_config.get("dfly_has_own_lm_head"):
+            raise ValueError("Use the BF16 target; export does not pack a private draft LM head")
+        for gate in ("gate", "gate1", "gate2"):
+            key = f"mtp_fusion.{gate}"
+            if key not in state or state[key].shape != (draft_config["hidden_size"],):
+                raise ValueError(f"Missing or invalid fuse012 weight: {key}")
     shard, not_converted = {}, []
     for key, value in state.items():
         if key in SHARED_WITH_TARGET:
@@ -191,7 +235,7 @@ def export(target: str, draft: str, out: str, fp8=None, block_size=None) -> None
             os.symlink(os.path.abspath(os.path.join(target, file_name)), link)
 
     served = {key: value for key, value in target_config.items() if not key.startswith("dfly_")}
-    served.update(dfly_fields(draft_config, block_size))
+    served.update(fields)
     if fp8 and "modules_to_not_convert" in quant:
         kept = [name for name in quant["modules_to_not_convert"] if not name.startswith(PREFIX)]
         quant["modules_to_not_convert"] = kept + sorted(not_converted)
@@ -212,8 +256,8 @@ def main() -> None:
         "--block-size",
         type=int,
         default=None,
-        help="the training dflash_block_size, anchor included, written as dfly_block_size; "
-        "vLLM then drafts block_size - 1 tokens unless num_speculative_tokens is given",
+        help="Serving block size including the verification token. For Hy4.1 flash "
+        "this is inferred from the seven predicted slots (8, not 7).",
     )
     args = parser.parse_args()
     export(

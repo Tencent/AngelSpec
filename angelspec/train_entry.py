@@ -380,6 +380,22 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
             raise ValueError("DFlash MRoPE packed-tree scoring is not aligned; disable OPD")
         if getattr(args, "online_eval_num_gpus", 0):
             raise ValueError("DFlash MRoPE serving is not supported by the current vLLM adapter")
+    if getattr(draft_model_config, "sample_from_anchor", False):
+        # OPD and the vLLM adapter read a block as the anchor slot plus block_size - 1 drafts.
+        if getattr(args, "dflash_opd_enabled", False):
+            raise NotImplementedError(
+                "sample_from_anchor drafts from the anchor slot, but OPD scores slots "
+                "1..block_size-1 only; disable OPD"
+            )
+        if getattr(args, "online_eval_num_gpus", 0):
+            raise NotImplementedError(
+                "sample_from_anchor drafts from the anchor slot, but the vLLM DFlash "
+                "adapter serves slots 1..block_size-1 only; disable online eval"
+            )
+        logger.info(
+            "DFlash: sample_from_anchor, slot k predicts the token at anchor+k+1, so a "
+            f"block drafts dflash_block_size={getattr(args, 'dflash_block_size', 16)} tokens"
+        )
 
     if getattr(args, "inference_engine_type", "hf") not in ("sgl", "hf", "vllm"):
         raise NotImplementedError(
@@ -660,6 +676,8 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
 
     fusion = getattr(draft_model_config, "mtp_fusion", None)
     if fusion is not None:
+        if fusion == "fuse012" and block_size < 3:
+            raise ValueError("mtp_fusion='fuse012' requires training.dflash_block_size >= 3")
         # Under vllm capture last_hidden_states is the pre-norm final hidden, which the
         # fusion puts through the target's final norm, as vLLM's MTP layer receives it.
         if getattr(args, "inference_engine_type", "hf") != "vllm":
@@ -681,13 +699,14 @@ def _validate_and_configure_dflash(args, draft_model_config) -> None:
             )
             source = "the target's MTP layer"
         slots = {
-            "slot0": "the anchor slot",
-            "slot1": "the first predicted slot",
-            "broadcast": "every block slot",
+            "slot0": "slot 0 (anchor)",
+            "slot1": "slot 1",
+            "broadcast": "all slots",
+            "fuse012": "slots 0, 1 and 2",
         }[fusion]
         logger.info(
-            "DFlash: MTP fusion adds the target's final hidden at anchor-1, fused with the "
-            f"anchor embedding, to {slots}'s input; the fusion starts from {source}"
+            f"DFlash: MTP fusion injects the anchor embedding and target hidden at anchor-1 "
+            f"into {slots}; the fusion starts from {source}"
         )
 
 

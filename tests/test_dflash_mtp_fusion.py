@@ -1,22 +1,4 @@
-"""MTP fusion (``DFlashConfig.mtp_fusion``): the opening of the target's MTP layer, added
-to the draft block input.
-
-Covers:
-1. DFlashConfig: off by default; the fields round-trip; modes, inits, the hidden size and
-   the drafters DFlashTrainer builds are enforced; the module is built last, so adding it
-   leaves the rest of the drafter's init unchanged
-2. MTPFusion: ``f = eh_proj(enorm(E) :: hnorm(h))``; slot gates for slot0 / broadcast
-3. DFlashModel: a zero gate leaves the loss bit-identical; with a gate, slot0 changes only
-   slot 0 and broadcast every slot, each by exactly ``gate * f(E(x_a), norm(h_{a-1}))``, and
-   a block whose anchor has no predecessor in its own document, or that is invalid, gets
-   nothing; the gate is the first to get a gradient and every parameter gets one; the
-   logged gate / ratio; the final hidden states and norm are required; the predecessor
-   rows handed over directly (USP) fuse exactly as read out of the whole sequence
-4. Loading from the target's ``mtp_layers.0`` (nested prefix, decoys, missing tensors,
-   shapes), the compatibility check, the trainer's init order against draft_init_path,
-   and train_entry's validation
-5. The real hy4 checkpoint (with ANGELSPEC_HY4_TARGET set)
-"""
+"""MTP fusion: slot gates, document boundaries, gradients and target initialization."""
 
 import json
 import os
@@ -43,7 +25,7 @@ from angelspec.models.target.target_mtp_fusion import (
 )
 
 H, V, L, BS = 32, 64, 32, 4
-MODES = ("slot0", "slot1", "broadcast")
+MODES = ("slot0", "slot1", "broadcast", "fuse012")
 # Block 0's anchor has no predecessor, block 2's opens document 1, block 4 is invalid.
 ANCHORS = torch.tensor([[0, 5, 13, 20, 26]])
 KEEP = torch.tensor([[True, True, True, True, False]])
@@ -54,6 +36,8 @@ FUSION_KEYS = {"enorm.weight", "hnorm.weight", "eh_proj.weight"}
 
 
 def _fusion_params(mode):
+    if mode == "fuse012":
+        return FUSION_KEYS | {"gate", "gate1", "gate2"}
     return FUSION_KEYS | ({"gate", "mask_gate"} if mode == "broadcast" else {"gate"})
 
 
@@ -245,6 +229,20 @@ class TestDFlashConfigMTPFusion(unittest.TestCase):
 
 
 class TestMTPFusionModule(unittest.TestCase):
+    def test_fuse012_requires_three_slots_and_trains_each_gate(self):
+        fusion = MTPFusion(H, "fuse012")
+        with self.assertRaisesRegex(ValueError, "at least 3"):
+            fusion.slot_gates(2)
+        inputs = torch.randn(2, H), torch.randn(2, H)
+        delta = fusion(*inputs, 7)
+        self.assertEqual(tuple(delta.shape), (2, 7, H))
+        self.assertTrue(torch.equal(delta, torch.zeros_like(delta)))
+        for slot, gate in enumerate((fusion.gate, fusion.gate1, fusion.gate2)):
+            fusion.zero_grad()
+            fusion(*inputs, 7)[:, slot].sum().backward()
+            for param in (fusion.gate, fusion.gate1, fusion.gate2):
+                self.assertEqual(bool(param.grad.abs().sum()), param is gate)
+
     def test_fusion_and_slot_gates(self):
         torch.manual_seed(0)
         fusion = MTPFusion(H, "broadcast")
@@ -285,6 +283,27 @@ class TestMTPFusionModule(unittest.TestCase):
 
 
 class TestDFlashModelMTPFusion(unittest.TestCase):
+    @torch.no_grad()
+    def test_positional_target_norm(self):
+        wrapper = _wrapper("slot0")
+        wrapper.draft_model.mtp_fusion.gate.fill_(0.5)
+        inputs = _inputs()
+        expected = wrapper(**inputs)
+        actual = wrapper(
+            inputs["input_ids"],
+            inputs["hidden_states_list"],
+            inputs["loss_mask"],
+            inputs["lm_head_weight"],
+            inputs["last_hidden_states"],
+            None,
+            inputs["target_norm"],
+            inputs["ctx_doc_ids"],
+            inputs["base_position_ids"],
+            ANCHORS,
+            KEEP,
+        )
+        torch.testing.assert_close(actual[:5], expected[:5])
+
     def test_a_zero_gate_leaves_the_drafter_unchanged(self):
         for mode in MODES:
             with self.subTest(mode=mode):
@@ -306,6 +325,9 @@ class TestDFlashModelMTPFusion(unittest.TestCase):
                     fusion.gate.normal_(generator=g)
                     if fusion.mask_gate is not None:
                         fusion.mask_gate.normal_(generator=g)
+                    if mode == "fuse012":
+                        fusion.gate1.normal_(generator=g)
+                        fusion.gate2.normal_(generator=g)
                 inputs = _inputs()
                 fused = _block_inputs(wrapper, inputs)
                 plain = _without_fusion(wrapper, lambda w=wrapper, i=inputs: _block_inputs(w, i))
@@ -316,6 +338,11 @@ class TestDFlashModelMTPFusion(unittest.TestCase):
                         continue
                     with torch.no_grad():
                         f = _expected_fusion(wrapper.draft_model, inputs, anchor)
+                    if mode == "fuse012":
+                        gates = torch.stack([fusion.gate, fusion.gate1, fusion.gate2])
+                        torch.testing.assert_close(delta[block, :3], gates * f)
+                        self.assertTrue(torch.equal(fused[block, 3:], plain[block, 3:]))
+                        continue
                     if mode == "broadcast":
                         torch.testing.assert_close(delta[block, 0], fusion.gate * f)
                         rest = delta[block, 1:]
@@ -604,6 +631,13 @@ class TestTargetMTPFusion(unittest.TestCase):
                 target_model_path=tmp,
             )
             _validate_and_configure_dflash(Namespace(**base), _config(mtp_fusion="slot0"))
+            _validate_and_configure_dflash(
+                Namespace(**base), _config(mtp_fusion="fuse012", sample_from_anchor=True)
+            )
+            with self.assertRaisesRegex(ValueError, "fuse012"):
+                _validate_and_configure_dflash(
+                    Namespace(**dict(base, dflash_block_size=2)), _config(mtp_fusion="fuse012")
+                )
             cases = {
                 "store_last_hidden_states": (dict(store_last_hidden_states=False), ValueError),
                 "vllm": (dict(inference_engine_type="sgl"), NotImplementedError),

@@ -76,9 +76,9 @@ class DSparkModel(DFlashModel):
         # Stops the confidence BCE at the head, so the drafter trains on the DFlash
         # loss alone.
         self.confidence_detach = bool(confidence_detach)
-        # Handoff buffer for corrected draft hidden states, between the
-        # ``_compute_draft_logits`` and ``_compute_extra_loss`` hooks.
+        # Reuse these features in the confidence loss.
         self._dspark_hidden_4d = None
+        self._dspark_lc_low_4d = None
 
     # ------------------------------------------------------------------
     # DFlash subclass hooks
@@ -92,18 +92,23 @@ class DSparkModel(DFlashModel):
         n_blocks: int,
         block_start: int = 0,
     ) -> torch.Tensor:
-        """Inject hidden-states correction + Markov bias, then project to logits.
-
-        ``prev_token_ids`` is ``[B, n_blocks, block_size]`` — the ground-truth
-        token preceding each draft slot's target (aligned with ``draft_hidden``).
-        """
+        """Compute teacher-forced logits and cache the confidence features."""
         bsz = draft_hidden.size(0)
+        backbone_hidden = draft_hidden
         draft_hidden = self._apply_hidden_correction(draft_hidden, prev_token_ids, block_start)
-
-        # Cache the corrected hidden states for the confidence head.
         self._dspark_hidden_4d = draft_hidden.view(bsz, n_blocks, self.block_size, -1)
 
         logits = F.linear(draft_hidden, lm_head_weight)
+        if getattr(self.draft_model, "confidence_head_with_lc", False):
+            logits, lc_low = self._apply_logit_correction(
+                logits, backbone_hidden, prev_token_ids, return_low_rank=True
+            )
+            self._dspark_lc_low_4d = (
+                None if lc_low is None else lc_low.view(bsz, n_blocks, self.block_size, -1)
+            )
+        else:
+            logits = self._apply_logit_correction(logits, backbone_hidden, prev_token_ids)
+            self._dspark_lc_low_4d = None
 
         # Markov-biased draft logits (teacher-forced previous token).
         if getattr(self.draft_model, "markov_head", None) is not None:
@@ -176,13 +181,20 @@ class DSparkModel(DFlashModel):
         hidden_4d = self._dspark_hidden_4d
         if getattr(self.draft_model.config, "confidence_on_prenorm_hidden", False):
             hidden_4d = self.draft_model.confidence_hidden.reshape(hidden_4d.shape)
+        conf_parts = [hidden_4d]
         if getattr(self.draft_model, "confidence_head_with_markov", False):
             prev_emb = self.draft_model.markov_head.get_prev_embeddings(prev_token_ids).to(
                 hidden_4d.dtype
             )
-            conf_features = torch.cat([hidden_4d, prev_emb], dim=-1)
-        else:
-            conf_features = hidden_4d
+            conf_parts.append(prev_emb)
+        if getattr(self.draft_model, "confidence_head_with_lc", False):
+            if self._dspark_lc_low_4d is None:
+                raise RuntimeError(
+                    "confidence_head_with_lc=True expected cached LC low-rank states from "
+                    "_compute_draft_logits."
+                )
+            conf_parts.append(self._dspark_lc_low_4d.to(hidden_4d.dtype))
+        conf_features = torch.cat(conf_parts, dim=-1) if len(conf_parts) > 1 else hidden_4d
         if self.confidence_detach:
             conf_features = conf_features.detach()
 

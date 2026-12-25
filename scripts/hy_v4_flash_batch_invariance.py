@@ -63,6 +63,7 @@ def main():
     parser.add_argument("--prefix", type=int, default=2560, help="cached prefix, block aligned")
     parser.add_argument("--tail", type=int, default=7, help="tokens a branch scores")
     args = parser.parse_args()
+    os.environ["ANGELSPEC_VLLM_PATCH"] = "1"
     os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
     import json

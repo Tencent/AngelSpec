@@ -167,6 +167,12 @@ def _tokenize_single(args):
     conversation, is_preformatted = messages, False
     extra_kwargs = {k: [v] for k, v in (extra or {}).items()}
     if template.image_layout == "hy4" and multimodal_inputs:
+        if image_processor is None and _worker_state.get("mm_processor_kwargs") is not None:
+            # Hy4.1 AutoProcessor may return only a tokenizer.
+            from vllm.transformers_utils.processors.hy_v4 import HYV4VLImageProcessor
+
+            image_processor = HYV4VLImageProcessor.from_pretrained(_worker_state["model_path"])
+            _worker_state["image_processor"] = image_processor
         if image_processor is None:
             raise ValueError(
                 "Hy4 flash media samples need inference.vllm.enable_multimodal and "

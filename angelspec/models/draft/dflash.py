@@ -30,6 +30,7 @@ Architecture overview:
     ``attentive_correction`` it also reads a draft layer's context again, its query
     knowing the previous token (see :mod:`angelspec.models.draft.attentive_correction`), optionally
     to the top-k uncorrected logits only (``enable_hidden_correction_topk``)
+  - Alternatively, low-rank correction after the LM head (``enable_logit_correction``)
   - Optional path selector reranking the unary top-k (``enable_path_selector``,
     see :mod:`angelspec.models.draft.path_selector`), also driven by the wrapper
   - Optional MTP fusion of the target's final hidden at the last accepted token into
@@ -88,7 +89,7 @@ TARGET_MLA_ROPE_DIMS = {"mla": 64, "glm53_mla": 0, "dsv41_mla": 64}
 _TARGET_MLA_TYPES = " or ".join(repr(name) for name in TARGET_MLA_ROPE_DIMS)
 #: Drafters built on DFlashDraftModel's own backbone (DFlashTrainer and its DSpark subclass).
 DFLASH_BACKBONE_MODEL_TYPES = ("dflash", "dspark", "dfly2")
-MTP_FUSION_MODES = ("slot0", "slot1", "broadcast")
+MTP_FUSION_MODES = ("slot0", "slot1", "broadcast", "fuse012")
 MTP_FUSION_INITS = ("target", "random")
 
 
@@ -227,13 +228,7 @@ class DFlashConfig(PretrainedConfig):
         moe_aux_free_bias_update: bool = False,
         moe_aux_free_bias_beta: float = 0.9,
         moe_aux_free_bias_gamma: float = 1e-4,
-        # The target's MTP layer opens by fusing its final hidden at a position with the
-        # next token's embedding; at the last accepted token, whose next token is the
-        # anchor, it predicts the drafter's first token. The training wrapper adds that
-        # fusion, through a zero-initialized gate, to the anchor slot's input ("slot0"), to
-        # the first predicted slot's ("slot1") or to every slot's ("broadcast").
-        # mtp_fusion_init="target" starts it from the target's MTP layer, "random" from
-        # scratch. See MTPFusion.
+        # All gated slots share one MTP projection.
         mtp_fusion: Optional[str] = None,
         mtp_fusion_init: str = "target",
         layer_arch: str = "dflash",
@@ -264,6 +259,13 @@ class DFlashConfig(PretrainedConfig):
         image_start_token_id: Optional[int] = None,
         image_end_token_id: Optional[int] = None,
         image_newline_token_id: Optional[int] = None,
+        # Shift labels by one so the anchor slot predicts the next token.
+        sample_from_anchor: bool = False,
+        enable_logit_correction: bool = False,
+        logit_correction_rank: Optional[int] = None,
+        logit_correction_intermediate_size: Optional[int] = None,
+        # Set to learn one correction scale per predicted slot.
+        logit_correction_num_slots: Optional[int] = None,
         **kwargs,
     ):
         rope_parameters = kwargs.get("rope_parameters")
@@ -321,6 +323,30 @@ class DFlashConfig(PretrainedConfig):
                     f"hidden_correction_topk must be in [1, vocab_size={vocab_size}], "
                     f"got {hidden_correction_topk}"
                 )
+        self.enable_logit_correction = enable_logit_correction
+        self.logit_correction_rank = logit_correction_rank
+        self.logit_correction_intermediate_size = logit_correction_intermediate_size
+        self.logit_correction_num_slots = logit_correction_num_slots
+        if enable_logit_correction:
+            if enable_hidden_correction:
+                raise ValueError(
+                    "enable_logit_correction replaces the hidden correction; unset "
+                    "enable_hidden_correction"
+                )
+            if type(logit_correction_rank) is not int or logit_correction_rank < 1:
+                raise ValueError(
+                    f"logit_correction_rank must be a positive int, got {logit_correction_rank!r}"
+                )
+            if logit_correction_num_slots is not None and (
+                type(logit_correction_num_slots) is not int or logit_correction_num_slots < 1
+            ):
+                raise ValueError(
+                    "logit_correction_num_slots must be None or a positive int, got "
+                    f"{logit_correction_num_slots!r}"
+                )
+        if not isinstance(sample_from_anchor, bool):
+            raise ValueError(f"sample_from_anchor must be a bool, got {sample_from_anchor!r}")
+        self.sample_from_anchor = sample_from_anchor
         # Path selector (see .path_selector): predecessor-conditioned rerank of
         # the unary top-k, which is what gives a block-parallel drafter an edge
         # between consecutive draft positions. Off by default, so a plain DFlash
@@ -1685,26 +1711,147 @@ def build_hidden_correction(config) -> Optional[nn.Module]:
     )
 
 
+class LogitCorrection(nn.Module):
+    """Condition a low-rank logit update on the previous token.
+
+    Only the update depends on that token, so serving can reuse the base logits.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        embed_size: int,
+        intermediate_size: int,
+        rank: int,
+        vocab_size: int,
+        rms_norm_eps: float = 1e-6,
+        num_slots: Optional[int] = None,
+    ):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.embed_size = int(embed_size)
+        self.intermediate_size = int(intermediate_size)
+        self.rank = int(rank)
+        self.vocab_size = int(vocab_size)
+        self.num_slots = None if num_slots is None else int(num_slots)
+
+        self.hidden_norm = DFlashRMSNorm(self.hidden_size, eps=rms_norm_eps)
+        self.embed_norm = DFlashRMSNorm(self.embed_size, eps=rms_norm_eps)
+        # Serving splits both projections at hidden_size.
+        in_features = self.hidden_size + self.embed_size
+        self.gate_proj = nn.Linear(in_features, self.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(in_features, self.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(self.intermediate_size, self.rank, bias=False)
+        self.out_proj = nn.Linear(self.rank, self.vocab_size, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+        if self.num_slots is not None:
+            self.slot_scale = nn.Parameter(torch.ones(self.num_slots))
+        else:
+            self.register_parameter("slot_scale", None)
+
+    def low_rank(
+        self,
+        hidden_states: torch.Tensor,
+        prev_token_embeds: torch.Tensor,
+        slot_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Return slot-scaled features of shape ``[..., rank]``."""
+        h_norm = self.hidden_norm(hidden_states)
+        e_norm = self.embed_norm(prev_token_embeds.to(hidden_states.dtype))
+        gate_in = torch.cat([h_norm, e_norm], dim=-1)
+        low = self.down_proj(F.silu(self.gate_proj(gate_in)) * self.up_proj(gate_in))
+        if self.slot_scale is not None:
+            if slot_ids is None:
+                raise ValueError("a LogitCorrection with slot_scale needs slot_ids")
+            low = low * self.slot_scale[slot_ids].unsqueeze(-1).to(low.dtype)
+        return low
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        prev_token_embeds: torch.Tensor,
+        slot_ids: Optional[torch.Tensor] = None,
+        return_low_rank: bool = False,
+    ):
+        """Add the correction and optionally return the confidence head's input features."""
+        low = self.low_rank(hidden_states, prev_token_embeds, slot_ids)
+        weight = self.out_proj.weight.to(logits.dtype)
+        flat = torch.addmm(
+            logits.reshape(-1, logits.shape[-1]),
+            low.reshape(-1, self.rank).to(logits.dtype),
+            weight.t(),
+        )
+        out = flat.view(logits.shape)
+        if return_low_rank:
+            return out, low
+        return out
+
+
+@torch.no_grad()
+def factorize_hidden_correction_readout(
+    lm_head_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    rank: int,
+    balanced: bool = True,
+    vocab_chunk: int = 16384,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute a truncated SVD without materializing ``lm_head_weight @ down_weight``.
+
+    Return ``(down_proj, out_proj, spectrum)``. The balanced form splits each retained
+    singular value evenly between the two factors.
+    """
+    device = lm_head_weight.device
+    down = down_weight.to(device=device, dtype=torch.float64)
+    intermediate = down.shape[1]
+    if not 1 <= rank <= intermediate:
+        raise ValueError(f"rank must be in [1, {intermediate}], got {rank}")
+    hidden = lm_head_weight.shape[1]
+    gram = torch.zeros(hidden, hidden, dtype=torch.float64, device=device)
+    for start in range(0, lm_head_weight.shape[0], vocab_chunk):
+        rows = lm_head_weight[start : start + vocab_chunk].to(torch.float64)
+        gram += rows.t() @ rows
+    readout_gram = down.t() @ gram @ down
+    eigvals, eigvecs = torch.linalg.eigh(readout_gram)
+    spectrum = eigvals.flip(0).clamp(min=0.0).sqrt()
+    basis = eigvecs.flip(1)[:, :rank]  # V_r, [intermediate, rank]
+    sigma = spectrum[:rank]
+    projected = (down @ basis).to(torch.float32)
+    out_proj = torch.cat(
+        [
+            lm_head_weight[start : start + vocab_chunk].float() @ projected
+            for start in range(0, lm_head_weight.shape[0], vocab_chunk)
+        ]
+    )  # U_r Σ_r
+    down_proj = basis.t()
+    if balanced:
+        root = sigma.sqrt()
+        down_proj = down_proj * root.unsqueeze(-1)
+        out_proj = out_proj / root.to(torch.float32).clamp(min=1e-12)
+    return down_proj.to(torch.float32), out_proj, spectrum.to(torch.float32)
+
+
+def build_logit_correction(config) -> Optional[nn.Module]:
+    if not bool(getattr(config, "enable_logit_correction", False)):
+        return None
+    hidden_size = int(config.hidden_size)
+    intermediate = getattr(config, "logit_correction_intermediate_size", None)
+    return LogitCorrection(
+        hidden_size=hidden_size,
+        embed_size=hidden_size,
+        intermediate_size=int(intermediate) if intermediate else hidden_size,
+        rank=int(config.logit_correction_rank),
+        vocab_size=int(config.vocab_size),
+        rms_norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+        num_slots=getattr(config, "logit_correction_num_slots", None),
+    )
+
+
 class MTPFusion(nn.Module):
-    """The opening of the target's MTP layer, added to the drafter's block input::
+    """Project the anchor embedding and normalized target hidden at anchor - 1 once.
 
-        f = eh_proj( enorm(E(x_a)) :: hnorm(h_{a-1}) )
-
-    hy4's MTP layer fuses the target's final hidden at a position with the embedding of the
-    token after it, then runs a decoder layer on ``f`` to predict the token after that. At
-    the last accepted token ``a - 1`` and the anchor ``x_a``, that prediction is the
-    drafter's first (``x_{a+1}``, block slot 1), and ``h_{a-1}`` is the one target state no
-    other drafter input carries: the target's last-layer output, which feeds only its LM
-    head and MTP layer. ``h`` is taken after the target's final norm, as vLLM hands it to
-    the MTP layer; ``::`` is feature-dim concat. Names and shapes match the target's
-    ``mtp_layers.0`` (see ``models.target.target_mtp_fusion``).
-
-    ``f`` reaches the block through per-channel gates, zero-initialized so that adding the
-    module leaves a drafter's output unchanged until they open. ``mode`` picks where:
-    ``"slot0"`` adds it to the anchor slot (where ``E(x_a)`` sits), ``"slot1"`` to the first
-    predicted slot (whose token the MTP layer predicts from ``f``), each through ``gate``;
-    ``"broadcast"`` adds it to every slot, through ``gate`` on the anchor slot and
-    ``mask_gate`` shared by the mask slots. None of the three depends on the block size.
+    ``fuse012`` gates the projection independently at slots 0, 1 and 2.
+    ``broadcast`` shares one gate across all mask slots.
     """
 
     def __init__(self, hidden_size: int, mode: str, rms_norm_eps: float = 1e-6):
@@ -1712,18 +1859,17 @@ class MTPFusion(nn.Module):
         if mode not in MTP_FUSION_MODES:
             raise ValueError(f"mode must be one of {MTP_FUSION_MODES}, got {mode!r}")
         self.mode = mode
-        # The block slot ``gate`` acts on.
         self.gate_slot = 1 if mode == "slot1" else 0
         self.enorm = DFlashRMSNorm(hidden_size, eps=rms_norm_eps)
         self.hnorm = DFlashRMSNorm(hidden_size, eps=rms_norm_eps)
         self.eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
-        # 1-D like norm weights, so BF16Optimizer keeps them on AdamW: Muon would
-        # orthogonalize a [slots, D] gate table as if it were a linear map.
+        # Keep gates 1-D so AdamW handles them instead of Muon.
         self.gate = nn.Parameter(torch.zeros(hidden_size))
         self.mask_gate = nn.Parameter(torch.zeros(hidden_size)) if mode == "broadcast" else None
+        self.gate1 = nn.Parameter(torch.zeros(hidden_size)) if mode == "fuse012" else None
+        self.gate2 = nn.Parameter(torch.zeros(hidden_size)) if mode == "fuse012" else None
 
     def fuse(self, anchor_embeds: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
-        """``f`` from ``[..., D]`` anchor embeddings and the target's (normed) final hiddens."""
         return self.eh_proj(
             torch.cat(
                 [self.enorm(anchor_embeds), self.hnorm(prev_hidden.to(anchor_embeds.dtype))],
@@ -1735,8 +1881,12 @@ class MTPFusion(nn.Module):
         """``[block_size, D]``: each block slot's gate, 0 where nothing is added."""
         if self.mask_gate is not None:
             return torch.cat([self.gate[None], self.mask_gate[None].expand(block_size - 1, -1)])
+        if self.mode == "fuse012" and block_size < 3:
+            raise ValueError("mtp_fusion='fuse012' requires a block of at least 3 slots")
         gates = [torch.zeros_like(self.gate)] * block_size
         gates[self.gate_slot] = self.gate
+        if self.mode == "fuse012":
+            gates[1], gates[2] = self.gate1, self.gate2
         return torch.stack(gates)
 
     def forward(
@@ -1802,6 +1952,7 @@ class DFlashDraftModel(PreTrainedModel):
       - hidden_correction: TreeFlash correction head, only with
         ``enable_hidden_correction`` (applied before the LM head by the
         ``DFlashModel`` training wrapper)
+      - logit_correction: optional low-rank update after the LM head
       - path_selector: predecessor-conditioned top-k reranker, only with
         ``enable_path_selector`` (also driven by the training wrapper, which
         supplies the unary logits it reranks)
@@ -1856,9 +2007,9 @@ class DFlashDraftModel(PreTrainedModel):
 
         self.final_norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        # TreeFlash correction (formula (1)); ``None`` unless enabled. Applied by
-        # the training wrapper right before the LM head, not inside forward().
+        # The training wrapper applies the selected correction around the LM head.
         self.hidden_correction = build_hidden_correction(config)
+        self.logit_correction = build_logit_correction(config)
 
         # Path selector; ``None`` unless enabled. Like the correction above it is
         # driven by the training wrapper (it needs the unary logits), not forward().

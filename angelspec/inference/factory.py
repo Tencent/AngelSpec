@@ -58,27 +58,19 @@ _VLLM_PORT_GROUP_SPAN = _VLLM_PORT_LOCAL_SLOTS * _VLLM_PORT_STRIDE  # 3200
 
 
 def _vllm_config_env_vars(args) -> dict[str, str]:
-    """``inference.vllm.env_vars`` as a plain dict, for the engine actor's runtime_env.
+    """Set plugin and engine variables in Ray's runtime_env before worker startup.
 
-    VllmEngine._apply_env_vars() already puts these in the engine process, but that
-    is too late for vLLM's own ray workers: under the ray executor backend they are
-    separate actors that inherit the raylet's environment, and
-    ray_executor_v2.initialize_worker() replays the engine's values with
-    os.environ.setdefault() — so a stale value baked into the raylet (e.g. an
-    NCCL_SOCKET_IFNAME for a different cluster, which NCCL then reports as
-    "Bootstrap : no socket interface found") can never be corrected. Ray's
-    runtime_env does override the inherited environment, and vLLM seeds its worker
-    runtime_env from the engine actor's own (parallel_config.ray_runtime_env), so
-    putting them here is what actually reaches the workers.
+    vLLM's later ``setdefault`` calls cannot override values inherited from the raylet.
     """
     raw = getattr(args, "vllm_env_vars", None)
     if isinstance(raw, DictConfig):
         raw = OmegaConf.to_container(raw, resolve=True)
     elif isinstance(raw, str):
         raw = json.loads(raw) if raw.strip() else {}
-    if not isinstance(raw, dict):
-        return {}
-    return {str(k): str(v) for k, v in raw.items() if v is not None}
+    env = {"ANGELSPEC_VLLM_PATCH": "1"}
+    if isinstance(raw, dict):
+        env.update({str(k): str(v) for k, v in raw.items() if v is not None})
+    return env
 
 
 def _vllm_port(engine_group: int, index: int) -> int:
@@ -158,6 +150,7 @@ def prepare_eval_engine(args, eval_pg, engine_group: int = 1):
         runtime_env={
             "env_vars": {
                 **get_angelspec_env_vars(),
+                "ANGELSPEC_VLLM_PATCH": "1",
                 "VLLM_PORT": str(_vllm_port(engine_group, 0)),
             }
         },

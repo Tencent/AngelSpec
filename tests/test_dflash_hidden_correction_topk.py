@@ -171,6 +171,7 @@ class TestTopkLogits(unittest.TestCase):
             draft_model=SimpleNamespace(),
             hidden_correction_topk=k,
             _apply_hidden_correction=lambda h, p, block_start=0: -9 * h,
+            _apply_logit_correction=lambda logits, h, p: logits,
             _prev_top1=lambda logits, prev: None,
         )
         out = DFlashModel._compute_draft_logits(fake, hidden, weight, prev, nb)

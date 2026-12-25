@@ -28,18 +28,33 @@ DeepSeek-V4.1's latent MQA with mHC residuals (`dsv41_mla`, `hc_mult: 4`), and G
 NoPE MLA with mHC residuals (`glm53_mla`, `hc_mult: 4`), which trains with
 `dflash_causal_attn` since its scores carry no positions.
 
+## DFly2.1 on Hy4.1 flash
+
+[Hy4.1 flash](https://huggingface.co/tencent/Hy4.1-flash) keeps the five dense draft
+layers and the same KV and index sharing. `fuse012` injects the MTP projection into
+the first three slots through separate gates. A rank-128 logit correction replaces
+hidden correction, and the confidence head also reads the 128 correction features.
+
+With `sample_from_anchor`, slot 0 predicts the next token. Training uses **7 slots**.
+The exporter infers a serving block of **8**: seven drafts plus one verification token.
+OPD and online evaluation do not support this slot layout.
+
+Use the **BF16** target, not INT4. The recipe initializes attention from the target
+and trains a fresh drafter rather than resuming the embedded one.
+
 ## Configuration and training
 
 | Target | Draft config | Recipe | Walkthrough |
 |---|---|---|---|
 | Hy4 | `angelspec/config/dfly2_hy_v4_draft_config.json` | `configs/vllm_hy_v4_dfly2_64k.yaml` | [hy-v4-dfly2](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-dfly2) |
 | Hy4 flash | `angelspec/config/dfly2_hy_v4_flash_draft_config.json` | `configs/vllm_hy_v4_flash_dfly2_256k.yaml` | [hy-v4-flash-dfly2](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-flash-dfly2) |
+| Hy4.1 flash (BF16) | `angelspec/config/dfly21_hy_v4_1_flash_draft_config.json` | `configs/vllm_hy_v4_1_flash_dfly21.yaml` | [hy-v4-1-flash-dfly21](https://github.com/Tencent/AngelSpec/tree/main/examples/hy-v4-1-flash-dfly21) |
 | DeepSeek-V4.1-Flash | `angelspec/config/dfly2_dsv41_flash_draft_config.json` | `configs/vllm_dsv41_flash_dfly2.yaml` | — |
 | GLM-5.3-Flash | `angelspec/config/dfly2_glm53_flash_draft_config.json` | `configs/vllm_glm53_flash_dfly2.yaml` | — |
 
 ## Serving
 
-`tools/export_dfly_to_target.py` packs a trained DFly2 drafter into the target
-checkpoint the way vLLM serves the drafter Hy4 and Hy4 flash ship with
-(`model.dfly_layers.*` and `dfly_*` config fields). vLLM support for serving the
-DeepSeek-V4.1-Flash and GLM-5.3-Flash drafters is coming soon.
+`tools/export_dfly_to_target.py` packs DFly2 or DFly2.1 into a Hy4-family target
+using `model.dfly_layers.*` weights and `dfly_*` config fields. Export to an empty
+directory outside the target and keep the linked target shards in place.
+vLLM support for serving the DeepSeek-V4.1-Flash and GLM-5.3-Flash drafters is coming soon.

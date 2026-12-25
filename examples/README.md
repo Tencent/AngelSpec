@@ -2,12 +2,13 @@
 
 Training examples organized by target model and scale.
 
-## Multi-Node (Hy4 and Hy4 flash)
+## Multi-Node (Hy4 family)
 
 | Example | Architecture | Mode | Released Model |
 |---------|-------------|------|----------------|
 | [hy-v4-dfly2](hy-v4-dfly2/) | DFly2 | From scratch | Ships with Hy4 |
 | [hy-v4-flash-dfly2](hy-v4-flash-dfly2/) | DFly2 | From scratch | Ships with Hy4 flash |
+| [hy-v4-1-flash-dfly21](hy-v4-1-flash-dfly21/) | DFly2.1 | From scratch | Ships with Hy4.1 flash (BF16) |
 
 ## Single-Node (Qwen3-8B)
 

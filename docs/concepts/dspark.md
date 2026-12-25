@@ -26,10 +26,10 @@ loss = <DFlash objective> + confidence_head_alpha * confidence_loss
 
 ## Configuration
 
-DSpark is selected by `DSparkConfig` (a superset of `DFlashConfig`). Relevant fields include the
-Markov head (`markov_rank`, `markov_head_type`) and the confidence head
-(`enable_confidence_head`, `confidence_head_with_markov`). Setting `model_arch` to
-`"dflare"` builds DSpark on the DFlare backbone (layer-wise target fusion) instead of DFlash.
+`DSparkConfig` extends `DFlashConfig` with a Markov head (`markov_rank`, `markov_head_type`)
+and a confidence head (`enable_confidence_head`). The latter can also read Markov embeddings
+(`confidence_head_with_markov`) or low-rank logit correction features (`confidence_head_with_lc`).
+Set `model_arch: "dflare"` to use the DFlare backbone instead of DFlash.
 
 The loss objective and distillation weights come from the shared `dflash_*` training knobs; see
 [Training](../basic_usage/training.md).

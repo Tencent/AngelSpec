@@ -505,12 +505,17 @@ class DFlashModel(nn.Module):
         # The context window rides on the drafter's config too, so the exported
         # config.json records the window the drafter was trained under.
         self.context_local_window = getattr(cfg, "context_local_window", None)
-        # vLLM's sample_from_anchor layout (DeepSeek's DSpark): slot 0 holds the anchor
-        # token and, like every slot, predicts the next one, so the labels sit one
-        # position right of DFlash's and slot 0 is supervised.
+        # With sample_from_anchor, slot 0 predicts the token after the anchor.
         self.sample_from_anchor = bool(getattr(cfg, "sample_from_anchor", False))
         self._label_shift = int(self.sample_from_anchor)
         self.first_pred_slot = 1 - self._label_shift
+        logit_correction = getattr(draft_model, "logit_correction", None)
+        num_slots = getattr(logit_correction, "num_slots", None)
+        if num_slots is not None and num_slots < block_size - self.first_pred_slot:
+            raise ValueError(
+                f"logit_correction_num_slots={num_slots} scales fewer slots than the "
+                f"{block_size - self.first_pred_slot} a block of {block_size} predicts"
+            )
         # Number of highest uncorrected logits the hidden correction reaches
         # (DFlashConfig.enable_hidden_correction_topk); 0 corrects every logit.
         self.hidden_correction_topk = (
@@ -1343,16 +1348,9 @@ class DFlashModel(nn.Module):
         target_norm: Optional[nn.Module],
         prev_hidden: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """The block input with the drafter's MTP fusion added (``DFlashConfig.mtp_fusion``).
+        """Fuse the anchor with its predecessor's final hidden state within the same document.
 
-        Fuses each anchor's embedding (its block's slot 0) with the target's final hidden
-        at the anchor's predecessor, the last accepted token, put through the target's
-        final norm as vLLM hands it to the MTP layer. A block whose anchor has no
-        predecessor in its own document gets nothing. ``prev_hidden`` (``[B, n_blocks,
-        D]``) hands over those rows directly, in place of reading them out of the
-        whole-sequence ``last_hidden_states``. Leaves the gates' RMS and the injection's
-        size, relative to the input it lands on in the slot ``gate`` acts on, in
-        ``_mtp_fusion_stats``.
+        USP passes the predecessor rows directly in ``prev_hidden``.
         """
         self._mtp_fusion_stats = {}
         fusion = getattr(self.draft_model, "mtp_fusion", None)
@@ -1386,11 +1384,16 @@ class DFlashModel(nn.Module):
         delta = delta * valid[..., None, None].to(delta.dtype)
 
         with torch.no_grad():
-            keep = valid.unsqueeze(-1).float()
-            slot = fusion.gate_slot
-            injected = (delta[:, :, slot].float().pow(2) * keep).sum()
-            base = (noise[:, :, slot].float().pow(2) * keep).sum()
-            gates = [g for g in (fusion.gate, fusion.mask_gate) if g is not None]
+            keep = valid[..., None, None].float()
+            width = 3 if fusion.mode == "fuse012" else 1
+            slots = slice(fusion.gate_slot, fusion.gate_slot + width)
+            injected = (delta[:, :, slots].float().pow(2) * keep).sum()
+            base = (noise[:, :, slots].float().pow(2) * keep).sum()
+            gates = [
+                g
+                for g in (fusion.gate, fusion.gate1, fusion.gate2, fusion.mask_gate)
+                if g is not None
+            ]
             gate_rms = torch.cat(gates).detach().float().pow(2).mean().sqrt()
             self._mtp_fusion_stats = {
                 "mtp_fusion_gate": gate_rms,
@@ -2065,6 +2068,29 @@ class DFlashModel(nn.Module):
             self._acorr_sums[block_start] = stats
         return corrected
 
+    def _apply_logit_correction(
+        self,
+        logits: torch.Tensor,
+        draft_hidden: torch.Tensor,
+        prev_token_ids: torch.Tensor,
+        return_low_rank: bool = False,
+    ):
+        """Correct logits for whole blocks, optionally returning confidence features."""
+        correction = getattr(self.draft_model, "logit_correction", None)
+        if correction is None:
+            return (logits, None) if return_low_rank else logits
+        bsz = draft_hidden.size(0)
+        prev_embeds = self.draft_model.embed_tokens(prev_token_ids)
+        prev_embeds = prev_embeds.view(bsz, -1, prev_embeds.size(-1))
+        slot_ids = None
+        if correction.slot_scale is not None:
+            # Scales start at the first prediction. Unsupervised anchors carry no loss.
+            rows = torch.arange(draft_hidden.size(1), device=draft_hidden.device)
+            slot_ids = (rows % self.block_size - self.first_pred_slot).clamp(min=0)
+        return correction(
+            logits, draft_hidden, prev_embeds, slot_ids, return_low_rank=return_low_rank
+        )
+
     @torch.no_grad()
     def _prev_top1(self, logits: torch.Tensor, prev_token_ids: torch.Tensor) -> torch.Tensor:
         """``[B, N]``: whether slot k's previous token is the argmax of slot k-1's
@@ -2128,17 +2154,9 @@ class DFlashModel(nn.Module):
         n_blocks: int,
         block_start: int = 0,
     ) -> torch.Tensor:
-        """Correct the draft hidden states (if enabled), then project to vocab
-        logits through the frozen LM head. DSpark overrides to add the Markov bias.
+        """Apply hidden correction before the LM head or logit correction after it.
 
-        ``prev_token_ids`` is ``[B, n_blocks, block_size]`` — the ground-truth
-        token preceding each draft slot's target (aligned with ``draft_hidden``),
-        which holds ``n_blocks`` blocks from ``block_start`` on.
-
-        With ``hidden_correction_topk`` set, only that many highest uncorrected
-        logits per position take their corrected value and the rest keep the
-        uncorrected one, which is the distribution serving draws from. The
-        selection itself carries no gradient.
+        Top-k selection uses detached, uncorrected logits, as in serving.
         """
 
         def head(hidden: torch.Tensor) -> torch.Tensor:
@@ -2149,6 +2167,7 @@ class DFlashModel(nn.Module):
             )
 
         corrected = head(self._apply_hidden_correction(draft_hidden, prev_token_ids, block_start))
+        corrected = self._apply_logit_correction(corrected, draft_hidden, prev_token_ids)
         if not self.hidden_correction_topk:
             return corrected
         base = head(draft_hidden)
@@ -2407,6 +2426,7 @@ class DFlashModel(nn.Module):
         return_draft: bool = False,
         position_ids: Optional[torch.Tensor] = None,
         opd_on_policy_prev: bool = False,
+        fusion_prev_hidden: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """Full DFlash training forward pass.
 
@@ -2440,13 +2460,13 @@ class DFlashModel(nn.Module):
                 (grad-carrying draft hidden + detached proposals/anchors) as a
                 trailing 7th element so the trainer can build the tree, score it,
                 and add the OPD-KL term.
+            fusion_prev_hidden: [B, n_blocks, D] pre-norm teacher rows at anchor - 1.
 
         Returns:
             loss: scalar training loss (objective-weighted, + optional distill)
             accuracy: scalar accuracy (binary mask, no decay)
-            loss_per_position: [block_size] mean loss at each within-block position
-                (index 0 is the anchor slot and always 0; indices 1..B-1 are the
-                predicted tokens at 1..B-1 steps past the anchor)
+            loss_per_position: [block_size] mean loss per slot. Slot 0 is supervised
+                only with ``sample_from_anchor``.
             acc_per_position: [block_size] mean accuracy at each within-block position
             count_per_position: [block_size] valid label count at each within-block
                 position before loss decay is applied
@@ -2479,12 +2499,22 @@ class DFlashModel(nn.Module):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
-        # 1-6. Shared backbone → draft hidden states + anchor bookkeeping
-        #      (doc-aware + injection args threaded through for packing/parity).
-        #      Under USP, context hidden states are seq-sharded inside the backbone;
-        #      input_ids / labels stay full-sequence.
-        # Teacher row 0 of each anchor is the final hidden at its predecessor, the row the
-        # MTP fusion reads; under USP it is the only copy of it this rank holds.
+        # Without label shift, teacher row 0 already holds the anchor's predecessor.
+        if (
+            fusion_prev_hidden is None
+            and self.sp_size > 1
+            and teacher_hidden_at_labels is not None
+        ):
+            if (
+                self.sample_from_anchor
+                and getattr(self.draft_model, "mtp_fusion", None) is not None
+            ):
+                raise ValueError(
+                    "USP with sample_from_anchor and mtp_fusion requires explicit "
+                    "fusion_prev_hidden (at anchor - 1), because teacher_hidden_at_labels "
+                    "starts at anchor"
+                )
+            fusion_prev_hidden = teacher_hidden_at_labels[:, :, 0]
         draft_hidden, anchor_positions, block_keep_mask, n_blocks = self._draft_backbone(
             input_ids,
             hidden_states_list,
@@ -2497,11 +2527,7 @@ class DFlashModel(nn.Module):
             context_pre_sharded=context_pre_sharded,
             last_hidden_states=last_hidden_states,
             target_norm=target_norm,
-            fusion_prev_hidden=(
-                teacher_hidden_at_labels[:, :, 0]
-                if self.sp_size > 1 and teacher_hidden_at_labels is not None
-                else None
-            ),
+            fusion_prev_hidden=fusion_prev_hidden,
         )
         fusion_components = {**self._mtp_fusion_stats, **self._attn_diag_stats}
 

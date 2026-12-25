@@ -1,25 +1,7 @@
-"""Single-node parity check for Hy4 flash hidden-state capture.
+"""Check Hy4 flash hidden-state capture against native vLLM.
 
-Run three steps on one 8-GPU node (``native`` and ``capture`` each load the model):
-
-    python scripts/hy_v4_flash_capture_parity.py native  --model $TARGET --out $DIR
-    python scripts/hy_v4_flash_capture_parity.py capture --model $TARGET --out $DIR
-    python scripts/hy_v4_flash_capture_parity.py compare --model $TARGET --out $DIR
-
-``native`` runs stock vLLM with AngelSpec's plugin disabled and records what the
-attention iHC pre-gate of ``--probe-layer`` makes of the residual stream. ``capture`` runs
-with the plugin and ``extract_hidden_states``, reading the cache through AngelSpec's
-Mooncake connector with Mooncake swapped for a file sink. ``compare`` checks that (1) the
-captured pre-norm final hidden state (aux id ``num_hidden_layers``) reproduces the capture
-run's own prompt logprobs through the target's final norm and lm_head, and (2) the probed
-layer's capture and the prompt logprobs match the native run where prefill attends densely
-(the first chunk, at most ``index_topk`` tokens). The probed layer must not carry Engram,
-whose residual the capture excludes.
-
-With ``--image`` / ``--video`` (repeatable, local files) the prompt asks about that media.
-``native`` hands vLLM one placeholder per item to expand itself; ``capture`` sends the
-prompt AngelSpec's data pipeline expands, so ``compare`` also checks that both expansions
-are the same tokens.
+Run native, capture and compare with the same --model, --out and --probe-layer.
+Compare pre-gate states on the dense prefix and reconstruct logprobs on the full prompt.
 """
 
 import argparse
@@ -27,13 +9,6 @@ import json
 import os
 import sys
 from pathlib import Path
-
-try:
-    from angelspec.inference.engine.mooncake_hidden_states_connector import (
-        MooncakeHiddenStatesConnector,
-    )
-except ImportError:  # pragma: no cover - angelspec missing
-    MooncakeHiddenStatesConnector = object
 
 PROMPT_TOKENS = 3000
 FILE_SINK_ENV = "HY4_FLASH_PARITY_SINK"
@@ -113,28 +88,58 @@ class _FileStore:
         raise RuntimeError(f"hidden-state capture failed for {sorted(keys)}")
 
 
-class AngelSpecFileConnector(MooncakeHiddenStatesConnector):
-    def _ensure_mooncake_store(self) -> bool:
-        if self._get_tp_rank() != 0:
-            return False
-        if self._mooncake_store is None:
-            self._mooncake_store = _FileStore(Path(os.environ[FILE_SINK_ENV]))
-        return True
+def __getattr__(name: str):
+    # vLLM imports this module for both modes. Only capture needs AngelSpec.
+    if name != "AngelSpecFileConnector":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    from angelspec.inference.engine.mooncake_hidden_states_connector import (
+        MooncakeHiddenStatesConnector,
+    )
+
+    # Keep the class importable by its module-level name across worker processes.
+    global AngelSpecFileConnector
+
+    class AngelSpecFileConnector(MooncakeHiddenStatesConnector):
+        def _ensure_mooncake_store(self) -> bool:
+            if self._get_tp_rank() != 0:
+                return False
+            if self._mooncake_store is None:
+                self._mooncake_store = _FileStore(Path(os.environ[FILE_SINK_ENV]))
+            return True
+
+    return AngelSpecFileConnector
 
 
-def _install_probe(worker, layer):
-    model = worker.model_runner.model
-    module = getattr(model, "language_model", model).model.layers[layer].hc_attn_layer.hc_pre
-    rows = []
-    module.register_forward_hook(lambda _m, _i, out: rows.append(out[0].detach().float().cpu()))
-    worker._angelspec_probe_rows = rows
+class NativeProbe:
+    """Worker extension: observe the stock model without replacing its forward."""
 
+    def install_hy4_probe(self, layers):
+        model = self.model_runner.model
+        decoder = getattr(model, "language_model", model).model
+        self._hy4_rows = {idx: [] for idx in layers}
+        for idx in layers:
+            layer = decoder.layers[idx]
+            pre = layer.hc_attn_layer.hc_pre
+            boundary = getattr(layer, "ihc_attn_boundary", None)
+            if boundary is not None and decoder.uses_fused_ihc():
+                # Fused iHC bypasses hc_pre, so replay it on the residual stream.
+                def record(_m, _i, out, *, pre=pre, rows=self._hy4_rows[idx]):
+                    rows.append(pre(out[0])[0].detach().float().cpu())
 
-def _dump_probe(worker, path):
-    import torch
+                boundary.register_forward_hook(record)
+            else:
+                pre.register_forward_hook(
+                    lambda _m, _i, out, rows=self._hy4_rows[idx]: rows.append(
+                        out[0].detach().float().cpu()
+                    )
+                )
 
-    if worker.rank == 0:
-        torch.save(torch.cat(worker._angelspec_probe_rows), path)
+    def dump_hy4_probe(self, path):
+        import torch
+
+        if self.rank == 0:
+            torch.save({k: torch.cat(v) for k, v in self._hy4_rows.items()}, path)
 
 
 def _text_prompt(tokenizer) -> str:
@@ -171,6 +176,11 @@ def _media_prompt(args, tokenizer, capture: bool):
     from angelspec.inference.engine.vllm_engine import VllmEngine
 
     processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=True)
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is None:
+        from vllm.transformers_utils.processors.hy_v4 import HYV4VLImageProcessor
+
+        image_processor = HYV4VLImageProcessor.from_pretrained(args.model)
     parser = create_parser(tokenizer, TEMPLATE_REGISTRY.get("hy4-think"))
     content = [{"type": "image", "image": path} for path in args.image]
     content += [{"type": "video", "video": path} for path in args.video]
@@ -178,7 +188,7 @@ def _media_prompt(args, tokenizer, capture: bool):
     text, media = render_hy4_media(
         parser,
         [{"role": "user", "content": content}],
-        processor.image_processor,
+        image_processor,
         MM_PROCESSOR_KWARGS,
         Hy4VideoLayout(args.model, MM_PROCESSOR_KWARGS) if args.video else None,
         add_generation_prompt=True,
@@ -204,10 +214,13 @@ def _media_prompt(args, tokenizer, capture: bool):
 
 
 def _run_engine(args, capture: bool):
-    if not capture:
+    if capture:
+        os.environ["ANGELSPEC_VLLM_PATCH"] = "1"
+    else:
         os.environ["VLLM_PLUGINS"] = ""
-        # collective_rpc pickles the probe functions to the workers.
-        os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(__file__).resolve().parent), *filter(None, [os.environ.get("PYTHONPATH")])]
+    )
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
@@ -220,7 +233,7 @@ def _run_engine(args, capture: bool):
         distributed_executor_backend="mp",
         trust_remote_code=True,
         max_model_len=8192,
-        max_num_seqs=2,
+        max_num_seqs=1,
         max_num_batched_tokens=args.max_num_batched_tokens,
         enforce_eager=True,
         gpu_memory_utilization=0.85,
@@ -229,21 +242,24 @@ def _run_engine(args, capture: bool):
         limit_mm_per_prompt={"image": len(args.image), "video": len(args.video)},
         mm_processor_kwargs=MM_PROCESSOR_KWARGS if args.image or args.video else None,
         engram_config={"cpu_offload": args.engram_cpu_offload},
+        kernel_config={"moe_backend": "triton"},
     )
     if capture:
+        from angelspec.inference.engine.vllm_runtime_patch import (
+            require_hy_v4_flash_capture,
+        )
+
+        require_hy_v4_flash_capture(multimodal=True)
         storage = out / "hidden_states"
         storage.mkdir(parents=True, exist_ok=True)
         os.environ[FILE_SINK_ENV] = str(storage)
-        os.environ["PYTHONPATH"] = os.pathsep.join(
-            [str(Path(__file__).resolve().parent), *filter(None, [os.environ.get("PYTHONPATH")])]
-        )
         kwargs["speculative_config"] = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
             "draft_model_config": {
                 "hf_config": {
                     "eagle_aux_hidden_state_layer_ids": [
-                        args.probe_layer,
+                        *args.probe_layer,
                         text["num_hidden_layers"],
                     ]
                 }
@@ -256,15 +272,17 @@ def _run_engine(args, capture: bool):
             "kv_buffer_device": "cuda",
         }
 
+    else:
+        kwargs["worker_extension_cls"] = "hy_v4_flash_capture_parity.NativeProbe"
     llm = LLM(**kwargs)
     if not capture:
-        llm.collective_rpc(_install_probe, args=(args.probe_layer,))
+        llm.collective_rpc("install_hy4_probe", args=(args.probe_layer,))
     media = args.image or args.video
     prompt = _media_prompt(args, tokenizer, capture) if media else _text_prompt(tokenizer)
     if capture and media:
         from angelspec.inference.engine.vllm_runtime_patch import PRETOKENIZED_MM_ENV
 
-        # Only this request is pre-expanded; engine start-up profiles with dummy prompts.
+        # Startup profiling uses unexpanded dummy prompts.
         os.environ[PRETOKENIZED_MM_ENV] = "1"
     outputs = llm.generate(
         [prompt],
@@ -272,7 +290,7 @@ def _run_engine(args, capture: bool):
         use_tqdm=False,
     )
     if not capture:
-        llm.collective_rpc(_dump_probe, args=(str(out / "native_probe.pt"),))
+        llm.collective_rpc("dump_hy4_probe", args=(str(out / "native_probe.pt"),))
     records = []
     for result in outputs:
         ids = list(result.prompt_token_ids)
@@ -303,11 +321,10 @@ def _compare(args):
     out = Path(args.out)
     (ref,) = json.loads((out / "native.json").read_text())
     (cap,) = json.loads((out / "capture.json").read_text())
-    probe = torch.load(out / "native_probe.pt")
+    probes = torch.load(out / "native_probe.pt", weights_only=True)
     model_dir = Path(args.model)
     text = json.loads((model_dir / "config.json").read_text())["text_config"]
-    if args.probe_layer + 1 in (text.get("engram_layer_ids") or ()):
-        raise ValueError(f"layer {args.probe_layer} carries Engram; probe another layer")
+    assert list(probes) == args.probe_layer, "native probe layers differ"
     norm = HYV4RMSNorm(text["hidden_size"], eps=text["rms_norm_eps"])
     norm.weight.data.copy_(_target_tensor(model_dir, "model.norm.weight"))
     lm_head = _target_tensor(model_dir, "lm_head.weight").float()
@@ -318,17 +335,20 @@ def _compare(args):
     assert payload["input_ids"].tolist() == ref["prompt_token_ids"], "captured token ids differ"
     probed, final = payload["hidden_states"].float(), payload["last_hidden_states"]
     assert torch.isfinite(probed).all() and torch.isfinite(final).all(), "non-finite capture"
-    assert probe.shape == probed.shape, (tuple(probe.shape), tuple(probed.shape))
+    assert probed.shape == (len(ids), len(probes) * text["hidden_size"])
 
     logprobs = torch.log_softmax(norm(final.to(torch.bfloat16)).float() @ lm_head.T, dim=-1)
     captured_lp = logprobs[:-1].gather(1, ids[1:, None]).squeeze(1)
     ref_lp = torch.tensor(ref["actual_logprobs"][1:])
     cap_lp = torch.tensor(cap["actual_logprobs"][1:])
     self_diff = (captured_lp - cap_lp).abs()
-    dense = min(text["index_topk"], args.max_num_batched_tokens) - 1
-    forward_diff = (ref_lp - cap_lp).abs()[:dense]
-    probe_diff = (probe[:dense] - probed[:dense]).abs()
-    probe_rel = (probe_diff.norm() / probe[:dense].norm()).item()
+    dense = min(len(ids), text["index_topk"], args.max_num_batched_tokens)
+    forward_diff = (ref_lp - cap_lp).abs()[: dense - 1]
+    errors = {}
+    for layer, captured in zip(args.probe_layer, probed.split(text["hidden_size"], dim=1)):
+        probe = probes[layer]
+        assert probe.shape == captured.shape, (layer, tuple(probe.shape), tuple(captured.shape))
+        errors[layer] = ((probe[:dense] - captured[:dense]).norm() / probe[:dense].norm()).item()
 
     print(
         f"tokens={len(ids)} probe layer {args.probe_layer} hidden={tuple(probed.shape)}\n"
@@ -336,24 +356,29 @@ def _compare(args):
         f"p99={torch.quantile(self_diff, 0.99):.4f} max={self_diff.max():.4f}\n"
         f"  capture vs native logprob, dense prefix ({dense} tokens) |diff| "
         f"mean={forward_diff.mean():.4f} max={forward_diff.max():.4f}\n"
-        f"  probed capture vs native pre-gate, dense prefix: max |diff|={probe_diff.max():.4g} "
-        f"rel={probe_rel:.3g}",
+        f"  capture vs native pre-gate, dense prefix: rel={errors}",
         flush=True,
     )
-    ok = self_diff.mean() < args.tol and forward_diff.mean() < args.tol and probe_rel < 1e-2
+    ok = (
+        self_diff.mean() < args.tol
+        and forward_diff.mean() < args.tol
+        and all(err < 1e-2 for err in errors.values())
+    )
     print("PARITY_OK" if ok else "PARITY_FAILED", flush=True)
     sys.exit(0 if ok else 1)
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["native", "capture", "compare"])
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--tp", type=int, default=8)
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
     parser.add_argument("--tol", type=float, default=0.05, help="max mean |logprob diff|")
-    parser.add_argument("--probe-layer", type=int, default=25, help="a layer without Engram")
+    parser.add_argument(
+        "--probe-layer", type=int, nargs="+", default=[25], help="non-Engram layers"
+    )
     parser.add_argument("--image", action="append", default=[], help="an image to ask about")
     parser.add_argument("--video", action="append", default=[], help="a video to ask about")
     parser.add_argument(
@@ -362,6 +387,14 @@ def main():
         help="keep the Engram tables in pinned host memory instead of on the GPUs",
     )
     args = parser.parse_args()
+    text = json.loads((Path(args.model) / "config.json").read_text())["text_config"]
+    if args.probe_layer != sorted(set(args.probe_layer)):
+        parser.error("--probe-layer must contain distinct, ascending layer indices")
+    for idx in args.probe_layer:
+        if not 0 < idx < text["num_hidden_layers"] or idx + 1 in (
+            text.get("engram_layer_ids") or ()
+        ):
+            parser.error(f"{idx} is not a non-Engram decoder boundary")
     Path(args.out).mkdir(parents=True, exist_ok=True)
     if args.mode == "compare":
         _compare(args)

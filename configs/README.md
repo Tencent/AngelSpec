@@ -31,6 +31,7 @@ python -m angelspec.train_entry --config configs/sglang_qwen3_8b.yaml training.l
 | `vllm_dsv41_flash_dspark.yaml` | vLLM | DeepSeek-V4.1-Flash | DSpark, 32k, 16 GPUs |
 | `vllm_glm53_flash_dflash.yaml` | vLLM | GLM-5.3-Flash | DFlash, 32k USP, 16 GPUs |
 | `vllm_glm53_flash_dfly2.yaml` | vLLM | GLM-5.3-Flash | DFly2, 32k, 16 GPUs |
+| `vllm_hy_v4_1_flash_dfly21.yaml` | vLLM | Hy4.1 flash | DFly2.1 BF16 smoke test, 4k, 16 GPUs |
 | `vllm_hy_v4_dfly2_64k.yaml` | vLLM | Hy4 | The shipped DFly2 drafter, 64k, 48 GPUs |
 | `vllm_hy_v4_flash_dfly2_256k.yaml` | vLLM | Hy4 flash | The shipped DFly2 drafter, 256k, 32 GPUs |
 | `vllm_hy_v4_flash_dfly_256k.yaml` | vLLM | Hy4 flash | DFly, 256k USP, 32 GPUs |

@@ -20,6 +20,7 @@ AngelSpec is developed by the Tencent Hunyuan AI Infra team, which is a torch-na
 
 ## Latest News
 
+- **[2026/12/24]** We've open-sourced the [training code](examples/hy-v4-1-flash-dfly21/) for **DFly2.1**, the drafter that powers speculative decoding in [**Hy4.1 flash**](https://huggingface.co/tencent/Hy4.1-flash). 🔥🔥🔥
 - **[2026/11/26]** We open-source **DFly2** in full: the [**weights**](https://huggingface.co/collections/AngelSlim/angelspec), the **training code** and the [**technical report**](https://arxiv.org/abs/2611.34776). Beyond Hy4 and Hy4 flash, DFly2 now also trains on **DeepSeek-V4.1-Flash** and **GLM-5.3-Flash**, with new MoE drafters released for [**Hy4 flash**](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6), [**DeepSeek-V4.1-Flash**](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6) and [**GLM-5.3-Flash**](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6). 🔥🔥🔥
 - **[2026/11/20]** We add training for **DFly2** on [**Hy4**](https://huggingface.co/tencent/Hy4). 🔥🔥🔥
 - **[2026/11/18]** We release **AngelSpec v0.2.0**, adding training for **DFly2**, the speculative-decoding drafter that ships with [**Hy4 flash**](https://huggingface.co/tencent/Hy4-flash). DFly2 reuses the target's **sparse KV cache and top-k indices**, keeping drafting cost **constant at any context length**. Training for more open-source models, on-policy distillation, and the training and inference images are coming soon. 🔥🔥🔥
@@ -46,7 +47,7 @@ Inference and training run as separate GPU worker groups connected by a [Mooncak
 
 | Architecture | Method | Key Idea |
 |-------------|--------|----------|
-| **DFly2** | Block-parallel | Target's own sparse-attention picks and KV latents as draft context + MTP fusion (Hy4, Hy4 flash, DeepSeek-V4.1, GLM-5.3) |
+| **DFly2** | Block-parallel | Target's own sparse-attention picks and KV latents as draft context + MTP fusion (Hy4, Hy4 flash, Hy4.1 flash, DeepSeek-V4.1, GLM-5.3) |
 | **DFly** | Block-parallel | Hybrid target conditioning + hidden-correction AR head |
 | **DFlash** | Block-parallel | Anchor sampling + parallel block generation |
 | **DFlare** | Block-parallel | DFlash + learnable per-layer target fusion |
@@ -72,7 +73,11 @@ Besides the dense drafter built into Hy4 flash, we also release MoE drafters on 
 
 Its lead over DFlash and DSpark grows on long-context and agentic workloads; see the [results](#long-context-and-agentic-dfly2).
 
+The [DFly2.1 drafter](docs/concepts/dfly2.md#dfly21-on-hy41-flash) in Hy4.1 flash adds three-slot MTP fusion and replaces hidden correction with a low-rank logit correction.
+
 ## Quick Start
+
+For Hy4.1 flash, follow the [two-node example](examples/hy-v4-1-flash-dfly21/) with its pinned vLLM build. The single-node example below uses Qwen3.
 
 ```bash
 # Install AngelSpec + the vLLM backend
@@ -98,12 +103,13 @@ micromamba activate angelspec
 ## Examples
 
 <details open>
-<summary><b>Multi-node (Hy4 and Hy4 flash targets)</b></summary>
+<summary><b>Multi-node (Hy4 family)</b></summary>
 
 | Example | Architecture | Mode | Released Model |
 |---------|-------------|------|----------------|
 | [hy-v4-dfly2](examples/hy-v4-dfly2/) | DFly2 | From scratch | [tencent/Hy4](https://huggingface.co/tencent/Hy4) |
 | [hy-v4-flash-dfly2](examples/hy-v4-flash-dfly2/) | DFly2 | From scratch | [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) |
+| [hy-v4-1-flash-dfly21](examples/hy-v4-1-flash-dfly21/) | DFly2.1 | From scratch | [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) (BF16) |
 
 </details>
 

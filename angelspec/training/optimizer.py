@@ -31,26 +31,10 @@ from angelspec.utils.logging import print_on_rank0
 
 
 def _is_muon_matrix(name: str, param: torch.Tensor) -> bool:
-    """Whether a parameter is optimized by Muon (>=2-D weight matrix).
+    """Use Muon for linear maps, including MoE routers.
 
-    Follows the standard Muon convention: matrix parameters (ndim >= 2) EXCEPT
-    two kinds that stay on AdamW alongside all 1-D params (norms, biases):
-
-    * Lookup tables and classification heads, whose rows are per-token or
-      per-class embeddings. Orthogonalizing them forces an artificial
-      decorrelation between rows that carries no meaning: ``embed_tokens``,
-      ``lm_head``, DSpark's ``confidence_head`` ([1, hidden] scalar readout) and
-      ``markov_head`` (a per-token embedding and its vocabulary-sized readout),
-      and the path selector's ``codebook`` tables (indexed by token
-      id, so a row is a per-token embedding exactly like ``embed_tokens``; only a
-      handful of rows are even touched per step, and Newton-Schulz would
-      additionally all-gather the full [vocab, rank] matrix every step).
-    * Small gating tables that mix a handful of channels rather than acting as
-      linear maps: ``layer_fusion_weights`` (DFlare's [num_layers, T] mixing
-      logits).
-
-    The MoE ``router`` gate is deliberately NOT excluded: it stays on Muon, as it
-    has been for every MTP run on this branch.
+    Keep vectors, lookup tables, readout heads and layer-mixing weights on AdamW.
+    Orthogonalizing token or class rows would couple otherwise independent outputs.
     """
     if param.ndim < 2:
         return False
@@ -58,6 +42,7 @@ def _is_muon_matrix(name: str, param: torch.Tensor) -> bool:
     for excluded in (
         "embed_tokens",
         "lm_head",
+        "logit_correction.out_proj",
         "confidence_head",
         "markov_head",
         "codebook",

@@ -1,0 +1,10 @@
+# Hy4.1 flash BF16: Linux x86-64, Python 3.12, CUDA 13.
+vllm @ https://wheels.vllm.ai/a8a0566cc6225723bf522cc023754ee02259dda3/vllm-0.36.0rc1.dev763%2Bga8a0566cc-cp311-abi3-manylinux_2_28_x86_64.whl
+torch==2.14.0
+transformers==5.27.1
+tilelang==0.1.16
+nvidia-cutlass-dsl==4.8.0
+ray==2.51.1
+mooncake-transfer-engine==0.3.14
+nvidia-cuda-runtime-cu12==12.9.79
+pytest==9.2.0

@@ -7,10 +7,7 @@ inner ``Model`` class to inherit ``EagleModelMixin`` and call
 achieves this by editing each model file. To avoid patching the installed vLLM
 source, this module re-registers an enhanced subclass at runtime.
 
-The injection runs inside **every** vLLM process (driver, engine core, and—via
-``vllm.general_plugins`` entry point—each spawned worker) because the Eagle3
-capability check (``gpu_model_runner._maybe_setup_eagle3``) executes in the
-worker after the model is built.
+Workers check EAGLE3 support after model construction, so each process must opt in.
 
 Design notes:
   - The inner Model is decorated with ``@support_torch_compile``. Subclassing it
@@ -208,24 +205,35 @@ def _hyv4_flash_inner_forward(
     inputs_embeds=None,
     lookback_token_ids=None,
 ):
-    """EAGLE3 forward for ``HYV4FlashModel`` (Hy4 flash, ``hy_v4_flash``).
+    """Capture Hy4 flash activations on a single pipeline stage.
 
-    Mirrors ``vllm.models.hy_v4_flash.nvidia.model.HYV4FlashModel.forward``, Engram hashing
-    included, and the single-stage ``HYV4Model.forward`` it defers to without Engram (Flash
-    runs no pipeline parallelism), with auxiliary hidden-state capture added.
-
-    Under iHC the residual stream is ``[num_tokens, hc_mult, hidden]``. A capture at the input
-    of layer L is the 2D activation that layer's iHC pre-gate makes of the stream
-    (``hc_pre(prepare_input(h))``), taken before L's Engram residual is added; the capture
-    after the last layer is ``hc_head``'s output. Without iHC a capture is ``hidden +
-    residual``.
+    iHC taps use the next layer's pre-gate before Engram. The final tap is the
+    output of ``hc_head`` before RMSNorm.
     """
     import torch
 
     want = self.aux_hidden_state_layers
+    if not want:
+        return self._angelspec_native_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            lookback_token_ids=lookback_token_ids,
+        )
+    num_layers = len(self.layers)
+    if getattr(self, "start_layer", 0) or getattr(self, "end_layer", num_layers) != num_layers:
+        raise NotImplementedError("Hy4 flash hidden-state extraction requires pp_size=1")
     hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
     residual = None
     aux = {0: hidden} if 0 in want else {}
+
+    # SWA and sparse MLA use separate M-RoPE caches.
+    if hasattr(self, "rotary_embs"):
+        from vllm.models.hy_v4.common.mrope import set_token_rope
+
+        for rotary in self.rotary_embs:
+            set_token_rope(rotary, positions, hidden)
 
     hashes = None
     hash_indices = {}
@@ -240,37 +248,47 @@ def _hyv4_flash_inner_forward(
             ),
             dtype=torch.int32,
         )
+        metadata_layer = getattr(self, "engram_metadata_layer", None)
+        if metadata_layer is None:
+            metadata_layer = self.layers[0].self_attn.mla_attn.layer_name
         self.engram_hash.prepare_hashes_with_output(
-            input_ids,
-            lookback_token_ids,
-            self.layers[0].self_attn.mla_attn.layer_name,
-            hashes,
+            input_ids, lookback_token_ids, metadata_layer, hashes
         )
+        if getattr(self, "engram_prefetch_stream", None) is not None:
+            self.prepare_engram_lookups(hashes, hidden.dtype)
         hash_indices = {
             layer_id - 1: index for index, layer_id in enumerate(self.config.engram_layer_ids)
         }
 
-    num_layers = len(self.layers)
+    fused = hasattr(self, "uses_fused_ihc") and self.uses_fused_ihc()
+    carry = None
     for index, layer in enumerate(self.layers):
         if index in hash_indices:
+            if carry is not None:
+                hidden = self.layers[index - 1].hc_mlp_layer.post(*carry)
+                carry = None
             hidden = layer.hc_attn_layer.prepare_input(hidden)
             hidden = layer.engram_layer(hidden, hashes[hash_indices[index]])
-        hidden, residual = layer(positions, hidden, residual)
+        if fused:
+            carry = layer.forward_ihc_fused(positions, hidden, carry)
+        else:
+            hidden, residual = layer(positions, hidden, residual)
         boundary = index + 1
         if boundary in want and boundary < num_layers:
             if self.enable_ihc:
+                # Preserve the carry for the next fused layer.
+                stream = layer.hc_mlp_layer.post(*carry) if carry is not None else hidden
                 hc = self.layers[boundary].hc_attn_layer
-                aux[boundary], _ = hc.hc_pre(hc.prepare_input(hidden))
+                aux[boundary], _ = hc.hc_pre(hc.prepare_input(stream))
             else:
                 aux[boundary] = hidden + residual
 
+    if carry is not None:
+        hidden = self.layers[-1].hc_mlp_layer.post(*carry)
     hidden = self.hc_head(hidden) if self.enable_ihc else hidden + residual
     if num_layers in want:
         aux[num_layers] = hidden
-    hidden = self.norm(hidden)
-    if want:
-        return hidden, [aux[layer_id] for layer_id in want]
-    return hidden
+    return self.norm(hidden), [aux[layer_id] for layer_id in want]
 
 
 def _hyv4_inner_forward(
@@ -294,12 +312,20 @@ def _hyv4_inner_forward(
     from vllm.models.hy_v4.nvidia import model as hy_v4_model
     from vllm.sequence import IntermediateTensors
 
-    if hy_v4_model.is_sequence_parallel_active(
-        self.ihc_sequence_parallel, positions.shape[-1], hy_v4_model._IHC_SP_MIN_TOKENS
-    ):
-        raise RuntimeError("Hy4 hidden-state capture does not support iHC sequence parallelism")
-
     want = self.aux_hidden_state_layers
+    if not want:
+        return self._angelspec_native_forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+    if self.ihc_sequence_parallel:
+        min_tokens = getattr(self, "ihc_sp_min_tokens", None)
+        if min_tokens is None:
+            min_tokens = hy_v4_model._IHC_SP_MIN_TOKENS
+        if hy_v4_model.is_sequence_parallel_active(True, positions.shape[-1], min_tokens):
+            raise RuntimeError(
+                "Hy4 hidden-state capture does not support iHC sequence parallelism"
+            )
+
     pp = get_pp_group()
     if pp.is_first_rank:
         hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
@@ -376,6 +402,7 @@ _EAGLE3_TARGETS: dict[str, dict] = {
     # from the registry as ``HYV4FlashForCausalLM`` (above) and returns its output verbatim.
     "HYV4FlashVLForConditionalGeneration": {
         "modules": [
+            "vllm.models.hy_v4_flash.common.vl_model",
             "vllm.models.hy_v4_flash.nvidia.vl_model",
         ],
         "causal_lm": "HYV4FlashVLForConditionalGeneration",
@@ -691,6 +718,7 @@ def _build_enhanced_classes(
 
             self.make_empty_intermediate_tensors = make_empty_intermediate_tensors
 
+    EagleInnerModel._angelspec_native_forward = OrigModel.forward
     EagleInnerModel.forward = inner_forward
     EagleInnerModel.__name__ = f"Eagle3{inner_model_name}"
     EagleInnerModel.__qualname__ = EagleInnerModel.__name__
@@ -1464,21 +1492,17 @@ def apply_hy_v4_flash_batch_invariance() -> bool:
 
 
 def apply_hy_v4_flash_extract_compat() -> bool:
-    """Let Hy4 flash run vLLM's ``extract_hidden_states`` method.
-
-    Flash's ``validate_runtime`` admits DFly as the only speculative method and no KV
-    transfer. Hidden-state extraction drafts nothing: it submits prefill-only requests
-    (``max_tokens=1``) and hands the captured states to AngelSpec's KV connector. Every
-    other check still runs, and other speculative methods stay rejected.
-    """
+    """Allow prefill-only extraction in older Hy4 flash validators."""
     try:
         import functools
+        import sys
 
         from vllm.models.hy_v4_flash.nvidia import model as flash_model
-        from vllm.models.hy_v4_flash.nvidia import vl_model as flash_vl_model
-    except Exception:
+    except ImportError:
         return False
-    original = flash_model.validate_runtime
+    original = getattr(flash_model, "validate_runtime", None)
+    if original is None:
+        return False
     if getattr(original, "_angelspec_extract_compat", False):
         return True
 
@@ -1498,7 +1522,11 @@ def apply_hy_v4_flash_extract_compat() -> bool:
 
     validate_runtime._angelspec_extract_compat = True
     flash_model.validate_runtime = validate_runtime
-    flash_vl_model.validate_runtime = validate_runtime
+    # Already imported wrappers may still reference the original validator.
+    for name in _EAGLE3_TARGETS["HYV4FlashVLForConditionalGeneration"]["modules"]:
+        wrapper = sys.modules.get(name)
+        if wrapper is not None and getattr(wrapper, "validate_runtime", None) is original:
+            wrapper.validate_runtime = validate_runtime
     return True
 
 
@@ -1820,12 +1848,34 @@ def apply_dsv41_hidden_state_block_size() -> bool:
     return True
 
 
-def apply_all(archs: Iterable[str] | None = None) -> None:
-    """Entry point invoked by vLLM's ``vllm.general_plugins`` mechanism.
+def require_hy_v4_flash_capture(*, multimodal: bool) -> None:
+    """Check EAGLE3 registration before loading weights."""
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.interfaces import supports_eagle3
+    from vllm.plugins import load_general_plugins
 
-    Runs in every vLLM process. Injects EAGLE3 support for all known target
-    architectures (or the provided subset).
-    """
+    load_general_plugins()
+    archs = ["HYV4FlashForCausalLM"]
+    if multimodal:
+        archs.append("HYV4FlashVLForConditionalGeneration")
+    for arch in archs:
+        entry = ModelRegistry.models.get(arch)
+        if entry is None or not supports_eagle3(entry.load_model_cls()):
+            raise RuntimeError(
+                f"{arch} lacks EAGLE3 support for extract_hidden_states. Install AngelSpec "
+                "in the vLLM worker environment and check VLLM_PLUGINS allows angelspec_eagle3."
+            )
+
+
+def apply_all(archs: Iterable[str] | None = None) -> None:
+    """Leave ordinary vLLM serving unpatched unless explicitly enabled."""
+    if (
+        archs is None
+        and os.getenv("ANGELSPEC_VLLM_PATCH") != "1"
+        and os.getenv("ANGELSPEC_VLLM_ENGINE_DRIVER") != "1"
+        and "angelspec_eagle3" not in os.getenv("VLLM_PLUGINS", "").split(",")
+    ):
+        return
     from angelspec.inference.engine.deep_gemm_compat import (
         apply_deep_gemm_fp8_fp4_compat,
     )
