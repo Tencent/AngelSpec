@@ -415,17 +415,48 @@ class TestDFlashModelMTPFusion(unittest.TestCase):
                 plain = _without_fusion(wrapper, lambda w=wrapper, i=inputs: w(**i))[5]
                 self.assertNotIn("mtp_fusion_gate", plain)
 
-    def test_the_final_hidden_states_and_norm_are_required(self):
+    def test_the_final_hidden_states_are_required(self):
         wrapper = _wrapper("slot0")
-        for missing, message in (
-            ("last_hidden_states", "store_last_hidden_states"),
-            ("target_norm", "target norm"),
-        ):
-            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, message):
-                inputs = _inputs()
-                inputs.pop(missing)
-                with torch.no_grad():
-                    wrapper(**inputs)
+        inputs = _inputs()
+        inputs.pop("last_hidden_states")
+        with self.assertRaisesRegex(ValueError, "store_last_hidden_states"):
+            with torch.no_grad():
+                wrapper(**inputs)
+
+    def test_a_postnorm_engine_reads_the_hidden_as_is(self):
+        """sglang stores last_hidden_states already through the target's final norm, so
+        the trainer passes target_norm=None and the fusion must read the rows unchanged
+        -- normalizing them a second time would rescale every teacher row."""
+        wrapper = _wrapper("slot0")
+        fusion = wrapper.draft_model.mtp_fusion
+        with torch.no_grad():
+            fusion.gate.fill_(1.0)
+        prenorm = _inputs()
+        postnorm = _inputs()
+        postnorm["target_norm"] = None
+        plain = _without_fusion(wrapper, lambda w=wrapper, i=postnorm: _block_inputs(w, i))
+        delta_pre = _block_inputs(wrapper, prenorm) - plain
+        delta_post = _block_inputs(wrapper, postnorm) - plain
+        checked = 0
+        for block, anchor in enumerate(ANCHORS[0].tolist()):
+            if block not in FUSED_BLOCKS:
+                continue
+            embed = wrapper.draft_model.embed_tokens.weight[prenorm["input_ids"][0, anchor]]
+            raw = prenorm["last_hidden_states"][0, anchor - 1]
+            embed_normed = _rms_norm(embed, fusion.enorm.weight)
+
+            def expected(hidden):
+                return fusion.eh_proj.weight @ torch.cat(
+                    [embed_normed, _rms_norm(hidden, fusion.hnorm.weight)]
+                )
+
+            torch.testing.assert_close(delta_post[block, 0], expected(raw))
+            torch.testing.assert_close(delta_pre[block, 0], expected(prenorm["target_norm"](raw)))
+            # Same block, same weights: only the target norm separates the two, so the
+            # two answers must differ or the test would pass with the norm applied twice.
+            self.assertFalse(torch.allclose(delta_pre[block, 0], delta_post[block, 0]))
+            checked += 1
+        self.assertGreater(checked, 0)
 
     def test_propose_blocks_reads_them_too(self):
         wrapper = _wrapper("broadcast")
@@ -631,6 +662,11 @@ class TestTargetMTPFusion(unittest.TestCase):
                 target_model_path=tmp,
             )
             _validate_and_configure_dflash(Namespace(**base), _config(mtp_fusion="slot0"))
+            # sglang stores the post-norm final hidden; the fusion reads it as is.
+            _validate_and_configure_dflash(
+                Namespace(**dict(base, inference_engine_type="sgl")),
+                _config(mtp_fusion="slot0"),
+            )
             _validate_and_configure_dflash(
                 Namespace(**base), _config(mtp_fusion="fuse012", sample_from_anchor=True)
             )
@@ -640,7 +676,7 @@ class TestTargetMTPFusion(unittest.TestCase):
                 )
             cases = {
                 "store_last_hidden_states": (dict(store_last_hidden_states=False), ValueError),
-                "vllm": (dict(inference_engine_type="sgl"), NotImplementedError),
+                "inference_engine_type": (dict(inference_engine_type="hf"), NotImplementedError),
             }
             for message, (override, error) in cases.items():
                 with self.subTest(message=message), self.assertRaisesRegex(error, message):

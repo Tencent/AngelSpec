@@ -12,6 +12,15 @@ POSITION_RECIPE_KEY = "_position_recipe"
 # megatron_bin.
 IMAGE_NEWLINE_SLOTS_KEY = "image_newline_slots"
 
+#: The one position provider: the Hy4 image/video token layout.
+HY4_FLASH_MODEL_TYPE = "hy_v4_flash"
+#: ``model_type`` values that layout belongs to. Hy4 and Hy4 flash lay out image and
+#: video tokens alike, so one provider serves both. Both the drafter side
+#: (``training/position_config.py``) and the target side
+#: (``models/target/target_indexer.py``) identify the family by this, because the
+#: layout is a property of the checkpoint, not of ``mrope_section``.
+HY4_TARGET_MODEL_TYPES = (HY4_FLASH_MODEL_TYPE, "hy_v4_vl")
+
 
 @dataclass(frozen=True)
 class PositionRecipe:

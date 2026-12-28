@@ -3,12 +3,13 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from angelspec.data.positions import PositionRecipe, position_recipe_from_config
+from angelspec.data.positions import (
+    HY4_FLASH_MODEL_TYPE,
+    HY4_TARGET_MODEL_TYPES,
+    PositionRecipe,
+    position_recipe_from_config,
+)
 from angelspec.models.ops.mrope import validate_mrope_parameters
-
-HY4_FLASH_MODEL_TYPE = "hy_v4_flash"
-# Hy4 and Hy4 flash lay out image and video tokens alike, so one provider serves both.
-HY4_TARGET_MODEL_TYPES = (HY4_FLASH_MODEL_TYPE, "hy_v4_vl")
 
 
 def _mtp_attention_type(layer_types):

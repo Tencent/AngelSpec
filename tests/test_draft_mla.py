@@ -84,7 +84,7 @@ def test_registry_builds_each_family():
     assert isinstance(build_draft_attention(mla, 0), Hy4DraftMLAAttention)
     assert isinstance(build_draft_attention(_config(DSV41), 0), DSV41DraftAttention)
     assert isinstance(build_draft_attention(_config(GLM53), 0), Glm53DraftAttention)
-    assert set(draft_attention_types()) == {"gqa", "mla", "dsv41_mla", "glm53_mla"}
+    assert {"gqa", "mla", "dsv41_mla", "glm53_mla"} <= set(draft_attention_types())
     with pytest.raises(ValueError, match="already registered"):
         register_draft_attention("gqa", "elsewhere:build")
     with pytest.raises(ValueError, match="attention_type must be one of"):

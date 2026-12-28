@@ -533,6 +533,9 @@ class SglEngine(SglDecodeEngineMixin, InferenceEngine, RayActor):
         """
         from transformers import AutoConfig
 
+        from angelspec.utils.hf_config_registry import register_extra_hf_configs
+
+        register_extra_hf_configs()
         config = AutoConfig.from_pretrained(
             self.args.target_model_path,
             trust_remote_code=getattr(self.args, "trust_remote_code", True),
