@@ -6,8 +6,8 @@ import torch
 
 from angelspec.data.positions import prepare_sample_positions
 from angelspec.models.dflash import DFlashModel
+from angelspec.models.draft.adapters.hy4_mla import Hy4DraftMLAAttention
 from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
-from angelspec.models.draft.hy4_mla import Hy4DraftMLAAttention
 from angelspec.models.draft.mtp import _apply_rope_split, _interleaved_to_split_rope
 from angelspec.models.ops.mrope import mrope_text_block_mask
 from angelspec.training.dflash_trainer import DFlashTrainer

@@ -6,14 +6,13 @@ import pytest
 import torch
 import torch.nn as nn
 
+from angelspec.models.draft.adapters.dsv41_mla import sparse_latent_attention
 from angelspec.models.draft.dflash import DFlashConfig
-from angelspec.models.draft.dsv41_mla import sparse_latent_attention
 from angelspec.models.mtp import MTPModel
-from angelspec.models.ops import dsa_kernels
-from angelspec.models.ops.sparse_mla import torch_lightning_indexer, torch_sparse_mla
-from angelspec.training.activation_checkpointing import (
-    enable_dflash_activation_checkpointing,
-)
+from angelspec.models.ops.attention import dsa_kernels
+from angelspec.models.ops.attention.indices import torch_lightning_indexer
+from angelspec.models.ops.attention.mla import torch_sparse_mla
+from angelspec.training.fsdp import enable_dflash_activation_checkpointing
 
 
 @pytest.fixture

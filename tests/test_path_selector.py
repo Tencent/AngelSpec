@@ -28,11 +28,8 @@ import torch.nn.functional as F
 
 from angelspec.models.dflash import DFlashModel
 from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
-from angelspec.models.draft.path_selector import (
-    PathSelector,
-    build_path_selector,
-    selector_training_candidates,
-)
+from angelspec.models.heads.path_selector import PathSelector, build_path_selector
+from angelspec.models.ops.loss.dflash import selector_training_candidates
 from angelspec.training.optimizer import _is_muon_matrix
 
 SEL_A = 0.5

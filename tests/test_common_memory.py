@@ -185,7 +185,7 @@ def _chunked_sp_worker(rank, rendezvous, output):
     import torch.distributed as dist
 
     from angelspec.models.dflash import DFlashModel
-    from angelspec.models.ops.dflash_chunked_loss import chunked_dflash_loss
+    from angelspec.models.ops.loss.dflash import chunked_dflash_loss
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:

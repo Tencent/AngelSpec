@@ -14,14 +14,12 @@ from angelspec.inference.online_dump import build_online_capture_recipe
 from angelspec.models.draft.auto import AutoDraftModel, AutoDraftModelConfig
 from angelspec.models.draft.dflash import DFlashConfig
 from angelspec.models.draft.dfly import DFlyConfig
+from angelspec.models.draft.dfly2 import DFly2Config
 from angelspec.models.draft.dspark import DSparkConfig
 from angelspec.models.draft.offline_family import offline_family, offline_training_knobs
-from angelspec.training.activation_checkpointing import (
-    enable_dflash_activation_checkpointing,
-)
 from angelspec.training.dflash_trainer import DFlashTrainer
-from angelspec.training.dfly_trainer import DFlyTrainer
-from angelspec.training.dspark_trainer import DSparkTrainer
+from angelspec.training.dflash_variants import DFlyTrainer, DSparkTrainer
+from angelspec.training.fsdp import enable_dflash_activation_checkpointing
 from angelspec.training.offline import attach_offline_data, configure_model
 from tests.offline_native import native_recipe, to_native
 
@@ -56,6 +54,8 @@ def family_config(family):
         )
     if family == "dfly":
         return DFlyConfig(**values)
+    if family == "dfly2":
+        return DFly2Config(**values)
     if family == "dspark":
         return DSparkConfig(**values, markov_rank=4, enable_hidden_correction=True)
     if family == "dflare":
@@ -73,6 +73,82 @@ def trainer_for(config, args):
     trainer.args = args
     trainer.sp_group = None
     return trainer
+
+
+class TestDraftConstruction(unittest.TestCase):
+    def test_trainer_and_export_agree_on_architecture_and_weights(self):
+        architectures = {
+            "dflash": "DFlashDraftModel",
+            "gated": "DFlashGatedDraftModel",
+            "dflare": "DFlareDraftModel",
+            "dfly": "DFlyDraftModel",
+            "dfly_mla": "DFlyDraftModel",
+            "dspark": "DSparkDraftModel",
+            "dspark_mla": "DSparkDraftModel",
+            "dfly2": "DFly2DraftModel",
+        }
+        for family, expected in architectures.items():
+            with self.subTest(family=family):
+                config = family_config(family)
+                trainer = trainer_for(config, SimpleNamespace())
+                trained = trainer._build_draft_model(config)
+                exported = AutoDraftModel.from_config(family_config(family))
+                self.assertEqual(type(trained).__name__, expected)
+                self.assertIs(type(exported), type(trained))
+                exported.load_state_dict(trained.state_dict(), strict=True)
+
+    def test_dfly2_config_subclass_keeps_its_trainer_and_registered_model(self):
+        class ExtendedConfig(DFly2Config):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+
+        config = ExtendedConfig(model_arch="dflash")
+        self.assertEqual(offline_family(config), "dspark")
+        self.assertIs(
+            AutoDraftModel.resolve_model_class(config, family=DSparkConfig),
+            AutoDraftModel.resolve_model_class(DFly2Config()),
+        )
+
+    def test_gated_sum_takes_precedence_over_dflare(self):
+        config = family_config("dflare")
+        config.fusion_type = "gated_sum"
+        self.assertEqual(
+            AutoDraftModel.resolve_model_class(config).__name__, "DFlashGatedDraftModel"
+        )
+
+    def test_wrapper_options_and_family_overrides(self):
+        args = SimpleNamespace(
+            dflash_block_size=4,
+            dflash_num_anchors=5,
+            dflash_loss_decay_gamma=3.5,
+            dflash_causal_attn=True,
+            dflash_fp32_lm_head=False,
+            dspark_num_anchors=7,
+            dspark_loss_decay_gamma=None,
+            dspark_confidence_head_alpha=0.25,
+            dspark_confidence_detach=True,
+            dfly_context_chunk_size=8,
+            dfly_context_checkpoint=True,
+        )
+        for family in ("dflash", "dfly", "dspark", "dfly2"):
+            with self.subTest(family=family):
+                config = family_config(family)
+                trainer = trainer_for(config, args)
+                draft = trainer._build_draft_model(config)
+                wrapper = trainer._build_training_wrapper(draft)
+                self.assertEqual(wrapper.block_size, 4)
+                self.assertEqual(wrapper.loss_decay_gamma, 3.5)
+                self.assertTrue(wrapper.causal_attn)
+                self.assertFalse(wrapper.fp32_lm_head)
+                if family in ("dspark", "dfly2"):
+                    self.assertEqual(wrapper.num_anchors, 7)
+                    self.assertEqual(wrapper.confidence_head_alpha, 0.25)
+                    self.assertTrue(wrapper.confidence_detach)
+                else:
+                    self.assertEqual(wrapper.num_anchors, 5)
+                if family == "dfly":
+                    self.assertEqual(draft.context_chunk_size, 8)
+                    self.assertTrue(draft.context_checkpoint)
 
 
 class TestOfflineFamily(unittest.TestCase):

@@ -284,7 +284,7 @@ def test_dflash_receives_prepared_positions_never_reconstructs_in_forward():
 
 
 def test_shared_rotary_kernel_and_config_roundtrip():
-    from angelspec.models.draft.hy4_mla import Hy4DraftMLAAttention
+    from angelspec.models.draft.adapters.hy4_mla import Hy4DraftMLAAttention
     from angelspec.models.draft.mtp import MTPMLAAttention
 
     a = Hy4DraftMLAAttention(draft_config())

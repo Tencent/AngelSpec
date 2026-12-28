@@ -41,10 +41,13 @@ import torch.nn as nn
 from safetensors import safe_open
 
 from angelspec.data.positions import PositionRecipe, build_position_ids
-from angelspec.models.draft.llama3_eagle import LlamaRMSNorm, LlamaRotaryEmbedding
+from angelspec.models.draft.adapters.llama3_eagle import (
+    LlamaRMSNorm,
+    LlamaRotaryEmbedding,
+)
 from angelspec.models.draft.mtp import MTPCompressedIndexer, MTPIndexer
+from angelspec.models.ops.attention.tilelang_dsa import tilelang_dsa_available
 from angelspec.models.ops.mrope import MRotaryEmbedding, validate_mrope_positions
-from angelspec.models.ops.tilelang_dsa import tilelang_dsa_available
 from angelspec.models.ops.ulysses import all_gather_seq, gather_seq_rows
 from angelspec.models.target.block_quant import dequant_fp8_blocks
 

@@ -5,8 +5,8 @@ from unittest import mock
 
 import torch
 
-from angelspec.models.ops.sparse_mla import torch_lightning_indexer
-from angelspec.models.ops.tilelang_dsa import (
+from angelspec.models.ops.attention.indices import torch_lightning_indexer
+from angelspec.models.ops.attention.tilelang_dsa import (
     _indexer_query_chunk,
     tilelang_lightning_indexer,
 )
@@ -42,7 +42,8 @@ class TestIndexerQueryChunk(unittest.TestCase):
         self.ends = torch.tensor([2, 4, 5, 6, 8, 8, 11])
         self.calls = []
         patcher = mock.patch(
-            "angelspec.models.ops.tilelang_dsa._kernels", return_value=fake_kernels(self.calls)
+            "angelspec.models.ops.attention.tilelang_dsa._kernels",
+            return_value=fake_kernels(self.calls),
         )
         patcher.start()
         self.addCleanup(patcher.stop)

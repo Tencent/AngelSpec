@@ -9,9 +9,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 
 from angelspec.models.dflash import DFlashModel
 from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
-from angelspec.training.activation_checkpointing import (
-    enable_dflash_activation_checkpointing,
-)
+from angelspec.training.fsdp import enable_dflash_activation_checkpointing
 
 
 class CountingLayer(nn.Module):

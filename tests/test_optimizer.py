@@ -15,11 +15,11 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from angelspec.training.muon_utils import (
+from angelspec.training.optimizer import (
+    BF16Optimizer,
     adjust_lr_for_muon,
     zeropower_via_newtonschulz5,
 )
-from angelspec.training.optimizer import BF16Optimizer
 
 _TMPDIR = None
 

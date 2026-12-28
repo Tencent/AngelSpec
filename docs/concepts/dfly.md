@@ -68,12 +68,32 @@ than trained. `indexer_types` lets layers share indexers as Hy4 does: `"full"` o
 The trainer dispatches on the `DFlyConfig` type:
 
 - **Model:** `DFlyDraftModel` (in `angelspec/models/draft/dfly.py`)
-- **Trainer:** `DFlyTrainer` (in `angelspec/training/dfly_trainer.py`) — a thin
+- **Trainer:** `DFlyTrainer` (in `angelspec/training/dflash_variants.py`) — a thin
   subclass of `DFlashTrainer` that swaps in the `DFlyModel` wrapper (in
   `angelspec/models/dfly.py`) via the DFlash model-build hooks. Reads the
   `dflash_*` hyperparameter namespace.
 - **Loss:** Inherits the DFlash composable loss (CE + decay/D-PACE + optional KL/LK,
   plus an optional independent end-to-end multi-step TV term)
+
+## Extending the draft models
+
+`DFlyDraftModel` and `DFly2DraftModel` both derive directly from `DFlashDraftModel`.
+DFly uses `LayerFusionMixin` for stacked features and fusion weights. Its own
+`_init_backbone` and `forward` implement the FC residual and context chunking.
+DFly2 keeps the DFlash forward path, including target KV reuse. It shares
+`DSparkHeadsMixin` with DSpark and disables the Markov head by default.
+`DFly2Config` remains a `DSparkConfig` for trainer and checkpoint compatibility.
+
+Prediction heads and their projection hooks live in `angelspec/models/heads/`.
+For a new head, extend `_init_prediction_heads` after calling `super()` and, if
+needed, read the pre-norm tensor in `_finalize_hidden`. Keep the inherited `forward`
+so per-layer masks and target latents still work. Use `_build_layers` to change
+the decoder independently of the context and heads.
+
+Training objectives live in `angelspec/models/ops/loss/`. `dflash_objective.py`
+selects full or chunked projection using the operators in `dflash.py`. For an
+example of an auxiliary objective, `dspark.py` computes the acceptance target
+and confidence loss using predictions from `heads/dspark.py`.
 
 ## Relation to other architectures
 

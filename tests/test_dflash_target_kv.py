@@ -49,7 +49,7 @@ from angelspec.models.draft.dflash import (
     DFlashDraftModel,
     target_layers_per_draft_layer,
 )
-from angelspec.models.ops.tilelang_dsa import (
+from angelspec.models.ops.attention.tilelang_dsa import (
     DSA_INDEX_ALIGNMENT,
     tilelang_dsa_available,
 )
@@ -337,6 +337,20 @@ class TestDFlashConfigTargetKV(unittest.TestCase):
                     config_class(target_kv_layers=[4, 5], **fields)
         # DSpark heads on the DFlash backbone take the target's latents like DFlash.
         DSparkConfig(model_arch="dflash", target_kv_layers=[4, 5], **fields)
+
+    def test_inheriting_config_does_not_enable_target_features(self):
+        class CustomConfig(DFlashConfig):
+            model_type = "custom_backbone"
+
+        for options in (
+            dict(mtp_fusion="slot0"),
+            dict(attention_type="mla", target_kv_layers=2),
+            dict(attention_type="mla", target_attn_init_layers=0),
+        ):
+            with self.subTest(**options):
+                DFlashConfig(**options)
+                with self.assertRaisesRegex(ValueError, "custom_backbone"):
+                    CustomConfig(**options)
 
     def test_per_layer_targets_need_the_plain_drafter_forward(self):
         class OwnForward(DFlashDraftModel):

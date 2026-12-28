@@ -23,5 +23,5 @@ at most 2048 query rows and about 128 MiB of logits per call, a number fixes the
 
 The backward accumulates the KV gradient with atomics, so runs are not bitwise reproducible.
 
-The kernels in `angelspec/models/ops/tilelang_dsa_kernels.py` are adapted from TileLang's
+The kernels in `angelspec/models/ops/attention/tilelang_dsa_kernels.py` are adapted from TileLang's
 `examples/deepseek_v32` (MIT License).

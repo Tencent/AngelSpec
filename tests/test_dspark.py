@@ -25,14 +25,10 @@ import torch
 from angelspec.config.train_config import TrainingConfig
 from angelspec.models.draft.auto import AutoDraftModelConfig
 from angelspec.models.draft.dflash import DFlashConfig
-from angelspec.models.draft.dspark import (
-    AcceptRatePredictor,
-    DSparkConfig,
-    DSparkDraftModel,
-    VanillaMarkov,
-)
+from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
 from angelspec.models.dspark import DSparkModel
-from angelspec.training.dspark_trainer import DSparkTrainer
+from angelspec.models.heads.dspark import AcceptRatePredictor, VanillaMarkov
+from angelspec.training.dflash_variants import DSparkTrainer
 from angelspec.training.trainer import Trainer
 
 CE_A, L1_A, CF_A = 0.1, 0.9, 1.0

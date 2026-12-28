@@ -5,7 +5,7 @@ import importlib.util
 import pytest
 import torch
 
-from angelspec.models.ops.sparse_indices import (
+from angelspec.models.ops.attention.indices import (
     build_contiguous_causal_ranges,
     build_forced_tail_candidates,
     compressed_group_token_offsets,

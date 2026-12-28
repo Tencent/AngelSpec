@@ -27,11 +27,11 @@ class DFlashOPDMixin:
 
     def _opd_metric_keys(self) -> tuple:
         """Key set the configured OPD loss emits (must match across DP ranks)."""
-        from angelspec.models.ops.dfly_opd_loss import (
+        from angelspec.models.ops.loss.opd import (
+            _OPD_METRIC_KEYS,
             opd_greedy_metric_keys,
             opd_tempered_metric_keys,
         )
-        from angelspec.models.ops.loss import _OPD_METRIC_KEYS
 
         if self._opd_loss_name() == "greedy_accept":
             return opd_greedy_metric_keys(int(getattr(self.args, "dflash_block_size", 16)) - 1)
@@ -104,11 +104,11 @@ class DFlashOPDMixin:
         """OPD teacher via branch prompts on a decoder engine (multimodal-capable)."""
         import ray
 
-        from angelspec.models.ops.dfly_opd_loss import (
+        from angelspec.models.ops.loss.opd import (
             opd_greedy_accept_loss_from_hs,
             opd_tempered_accept_loss_from_hs,
+            opd_two_stream_kl_from_hs,
         )
-        from angelspec.models.ops.loss import opd_two_stream_kl_from_hs
 
         state = self._branch_opd_state
         draft_hidden = opd["draft_hidden"]  # [1, n_blocks*bs, D] (grad)

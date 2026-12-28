@@ -31,30 +31,24 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from transformers import PretrainedConfig
 
-from angelspec.models.draft.base import Eagle3DraftModel
-from angelspec.models.draft.llama3_eagle import (
+from angelspec.models.draft.adapters.llama3_eagle import (
     LlamaRMSNorm,
     LlamaRotaryEmbedding,
     apply_rotary_pos_emb,
     repeat_kv,
 )
-from angelspec.models.ops.attention_mask import (
-    mtp_causal_mask,
-    mtp_validity_mask,
-    validate_mtp_backend,
-)
-from angelspec.models.ops.dsa_kernels import (
+from angelspec.models.draft.base import Eagle3DraftModel
+from angelspec.models.ops.attention.dsa_kernels import (
     BoundDSAKernel,
     bind_dsa_kernel,
     dsa_kernel_names,
     is_dsa_kernel,
 )
-from angelspec.models.ops.flex_attention import (
+from angelspec.models.ops.attention.flex import (
     compile_friendly_create_block_mask,
     compile_friendly_flex_attention,
 )
-from angelspec.models.ops.mrope import MRotaryEmbedding, advance_mtp_positions
-from angelspec.models.ops.sparse_indices import (
+from angelspec.models.ops.attention.indices import (
     append_diagonal_kv_indices,
     build_contiguous_causal_ranges,
     build_forced_tail_candidates,
@@ -62,9 +56,16 @@ from angelspec.models.ops.sparse_indices import (
     compressed_middle_group_ranges,
     compute_compressed_cu_seqlens,
     expand_compressed_groups_to_tokens,
+    torch_lightning_indexer,
 )
-from angelspec.models.ops.sparse_mla import torch_lightning_indexer, torch_sparse_mla
-from angelspec.models.ops.tilelang_dsa import tilelang_lightning_indexer
+from angelspec.models.ops.attention.masks import (
+    mtp_causal_mask,
+    mtp_validity_mask,
+    validate_mtp_backend,
+)
+from angelspec.models.ops.attention.mla import torch_sparse_mla
+from angelspec.models.ops.attention.tilelang_dsa import tilelang_lightning_indexer
+from angelspec.models.ops.mrope import MRotaryEmbedding, advance_mtp_positions
 from angelspec.utils.distributed import get_sp_ulysses_group
 
 

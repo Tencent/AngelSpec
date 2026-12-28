@@ -8,16 +8,15 @@ import torch
 import torch.nn.functional as F
 
 from angelspec.models.dflash import DFlashModel
-from angelspec.models.draft.dflash import (
-    DFlashConfig,
-    DFlashDraftModel,
+from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from angelspec.models.draft.dfly2 import DFly2Config, DFly2DraftModel
+from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
+from angelspec.models.dspark import DSparkModel
+from angelspec.models.heads.serial import (
     HiddenStatesCorrection,
     LogitCorrection,
     factorize_hidden_correction_readout,
 )
-from angelspec.models.draft.dfly2 import DFly2Config, DFly2DraftModel
-from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
-from angelspec.models.dspark import DSparkModel
 
 H, I, V = 64, 48, 160
 EPS = 1e-6

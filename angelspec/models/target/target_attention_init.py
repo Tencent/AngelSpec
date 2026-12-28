@@ -18,7 +18,7 @@ from typing import Dict, List
 import torch
 import torch.nn as nn
 
-from angelspec.models.draft.llama3_eagle import LlamaRMSNorm
+from angelspec.models.draft.adapters.llama3_eagle import LlamaRMSNorm
 from angelspec.models.target.target_indexer import (
     DSA_LAYER_TYPES,
     _text_config,
@@ -113,7 +113,7 @@ class TargetAttentionTeacher(nn.Module):
 
     def __init__(self, draft_config, layer: int):
         super().__init__()
-        from angelspec.models.draft.hy4_mla import Hy4DraftMLAAttention
+        from angelspec.models.draft.adapters.hy4_mla import Hy4DraftMLAAttention
 
         self.layer = int(layer)
         self.input_layernorm = LlamaRMSNorm(

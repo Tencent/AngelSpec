@@ -2,15 +2,14 @@
 
 dfly is a DFlash-family drafter (its own ``DFlyConfig`` / ``"Qwen3DFlyModel"`` →
 ``DFlyTrainer`` / ``DFlyModel``) so the hidden-states correction runs through the
-wrapper hook. It is a ``DFlareDraftModel`` whose layers are restored to DFlash
-shared-KV layers, with the DFlash FC ``context_proj`` re-added and the DFlare
-per-layer fusion applied as a residual. It has no dependency on DSpark.
+wrapper hook. DFly uses DFlash's shared-KV layers and adds the per-layer target
+mixture as a residual on top of the FC projection.
 
 Covers:
 1. auto/dispatch: ``DFlyConfig`` → ``DFlyDraftModel`` (and a plain ``DSparkConfig``
    still → ``DSparkDraftModel`` — no cross-routing).
 2. Structure: DFlash shared-KV layers (no separate ``k_proj_target``), the
-   re-added ``context_proj``, the inherited ``layer_fusion_weights`` / ``context_norm``.
+   shared ``context_proj``, ``layer_fusion_weights`` and ``context_norm``.
 3. hidden_correction: present, zero-init identity, and NO markov / confidence head.
 4. ``target_hidden_size != hidden_size`` raises.
 5. Tiny forward through the ``DFlyModel`` wrapper: 6-tuple, finite loss, slot-0
@@ -30,20 +29,21 @@ from unittest import mock
 
 import torch
 
-import angelspec.models.draft.hy4_mla as hy4_mla
+import angelspec.models.draft.adapters.hy4_mla as hy4_mla
 from angelspec.models.dfly import DFlyModel
-from angelspec.models.draft.auto import AutoDraftModel
-from angelspec.models.draft.dflash import DFlashAttention
-from angelspec.models.draft.dfly import DFlyConfig, DFlyDraftModel
-from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
-from angelspec.models.draft.hy4_mla import (
+from angelspec.models.draft.adapters.hy4_mla import (
     Hy4DraftMLAAttention,
     keep_mask_to_indices,
     keep_mask_to_ranges,
     materialize_keep_mask,
 )
-from angelspec.models.ops import dsa_kernels
-from angelspec.models.ops.sparse_mla import torch_lightning_indexer
+from angelspec.models.draft.auto import AutoDraftModel
+from angelspec.models.draft.dflash import DFlashAttention, DFlashDraftModel
+from angelspec.models.draft.dfly import DFlyConfig, DFlyDraftModel
+from angelspec.models.draft.dfly2 import DFly2Config, DFly2DraftModel
+from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
+from angelspec.models.ops.attention import dsa_kernels
+from angelspec.models.ops.attention.indices import torch_lightning_indexer
 
 H, V, BS = 64, 128, 4
 
@@ -79,6 +79,59 @@ def _config(**kw):
 
 
 class TestDflyDispatchAndStructure(unittest.TestCase):
+    def test_variants_extend_dflash_independently(self):
+        for variant in (DFlyDraftModel, DFly2DraftModel):
+            self.assertIn(DFlashDraftModel, variant.__bases__)
+            self.assertIs(variant._build_layers, DFlashDraftModel._build_layers)
+
+        fly = AutoDraftModel.from_config(DFlyConfig(**_base()))
+        fly2 = AutoDraftModel.from_config(DFly2Config(**_base(enable_confidence_head=True)))
+        self.assertIs(type(fly2), DFly2DraftModel)
+        self.assertIs(DFly2DraftModel.forward, DFlashDraftModel.forward)
+        self.assertTrue(hasattr(fly, "layer_fusion_weights"))
+        self.assertFalse(hasattr(fly2, "layer_fusion_weights"))
+        self.assertIsNotNone(fly.hidden_correction)
+        self.assertIsNone(fly2.markov_head)
+        self.assertIsNotNone(fly2.confidence_head)
+        features = [torch.randn(1, 5, H) for _ in range(2)]
+        self.assertEqual(fly.extract_context_feature(features).shape, (1, 5, 2, H))
+        self.assertEqual(fly2.extract_context_feature(features).shape, (1, 5, H))
+
+    def test_dfly2_loads_dspark_heads_and_preserves_prenorm_gradients(self):
+        fields = _base(
+            markov_rank=4,
+            enable_confidence_head=True,
+            confidence_head_with_markov=True,
+            confidence_on_prenorm_hidden=True,
+        )
+        spark = DSparkDraftModel(DSparkConfig(**fields))
+        fly2 = DFly2DraftModel(DFly2Config(**fields))
+        fly2.load_state_dict(spark.state_dict(), strict=True)
+        tokens = torch.arange(BS).unsqueeze(0)
+        context = torch.randn(1, 5, H)
+        positions = torch.arange(5).unsqueeze(0)
+        expected = spark(tokens, context, tokens, positions)
+        actual = fly2(tokens, context, tokens, positions)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(fly2.final_norm(fly2.confidence_hidden), actual)
+        inputs = torch.cat(
+            [fly2.confidence_hidden, fly2.markov_head.get_prev_embeddings(tokens)], -1
+        )
+        fly2.confidence_head(inputs).sum().backward()
+        self.assertIsNotNone(fly2.layers[0].self_attn.q_proj.weight.grad)
+        self.assertIsNotNone(fly2.markov_head.markov_w1.weight.grad)
+
+    def test_dfly_context_settings_are_runtime_only(self):
+        fly = DFlyDraftModel(_config())
+        keys = list(fly.state_dict())
+        saved = fly.config.to_dict()
+        fly.configure_context(chunk_size=3, checkpoint=True)
+        self.assertEqual((fly.context_chunk_size, fly.context_checkpoint), (3, True))
+        self.assertEqual(list(fly.state_dict()), keys)
+        self.assertEqual(fly.config.to_dict(), saved)
+        with self.assertRaisesRegex(ValueError, "dfly_context_chunk_size"):
+            fly.configure_context(chunk_size=-1)
+
     def test_auto_dispatch(self):
         fly = AutoDraftModel.from_config(_config())
         self.assertIsInstance(fly, DFlyDraftModel)
@@ -88,7 +141,7 @@ class TestDflyDispatchAndStructure(unittest.TestCase):
         self.assertNotIsInstance(ds, DFlyDraftModel)
 
     def test_shared_kv_layers(self):
-        # dfly restores DFlash shared-KV layers: k_proj/v_proj present, and NOT
+        # DFly uses DFlash shared-KV layers: k_proj/v_proj present, and NOT
         # DFlare's separate context projections (k_proj_target / v_proj_target).
         fly = DFlyDraftModel(_config())
         self.assertEqual(len(fly.layers), fly.num_layers)
@@ -101,13 +154,12 @@ class TestDflyDispatchAndStructure(unittest.TestCase):
     def test_context_proj_and_fusion_wired(self):
         cfg = _config()
         fly = DFlyDraftModel(cfg)
-        # FC context projection re-added (DFlare.__init__ had deleted it).
+        # Shared FC projection plus one target mixture per decoder layer.
         self.assertTrue(hasattr(fly, "context_proj"))
         self.assertEqual(
             tuple(fly.context_proj.weight.shape),
             (H, cfg.num_target_layers * H),
         )
-        # DFlare fusion + norm inherited.
         self.assertEqual(
             tuple(fly.layer_fusion_weights.shape),
             (cfg.num_hidden_layers, cfg.num_target_layers),
@@ -779,7 +831,7 @@ def _flex_mla_config(**kw):
 def _multi_block_mask(ctx_len, n_blocks, block_size, device, dropped=()):
     """A DFly training mask with ``n_blocks`` anchors spread across the context."""
     from angelspec.models.dflash import _create_dflash_mask_mod
-    from angelspec.models.ops.flex_attention import compile_friendly_create_block_mask
+    from angelspec.models.ops.attention.flex import compile_friendly_create_block_mask
 
     keep_blocks = torch.ones(1, n_blocks, dtype=torch.bool, device=device)
     for b in dropped:

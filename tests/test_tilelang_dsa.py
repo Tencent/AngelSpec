@@ -5,8 +5,9 @@ and q/kv/sink gradients, with -1 slots, rows with no key, head counts off the ke
 import pytest
 import torch
 
-from angelspec.models.ops.sparse_mla import torch_lightning_indexer, torch_sparse_mla
-from angelspec.models.ops.tilelang_dsa import (
+from angelspec.models.ops.attention.indices import torch_lightning_indexer
+from angelspec.models.ops.attention.mla import torch_sparse_mla
+from angelspec.models.ops.attention.tilelang_dsa import (
     tilelang_dsa_available,
     tilelang_lightning_indexer,
     tilelang_sparse_mla,

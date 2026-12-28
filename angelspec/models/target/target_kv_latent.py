@@ -28,7 +28,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from angelspec.models.draft.llama3_eagle import LlamaRMSNorm
+from angelspec.models.draft.adapters.llama3_eagle import LlamaRMSNorm
 from angelspec.models.draft.mtp import _apply_rope_split, _interleaved_to_split_rope
 from angelspec.models.target.target_indexer import (
     DSA_LAYER_TYPES,

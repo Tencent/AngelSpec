@@ -173,7 +173,7 @@ class Eagle3Trainer(Trainer):
         self.verifier_norm = self.target_lm_head.norm
 
         if getattr(self.args, "attention_backend", None) == "fa4":
-            from angelspec.models.draft.llama3_eagle import (
+            from angelspec.models.draft.adapters.llama3_eagle import (
                 _has_cute_dsl,
                 warmup_flash_attention_masked,
             )

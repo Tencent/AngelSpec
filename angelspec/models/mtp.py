@@ -21,9 +21,9 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from angelspec.models.ops.argmax import chunked_argmax
-from angelspec.models.ops.attention_mask import validate_mtp_backend
+from angelspec.models.ops.attention.masks import validate_mtp_backend
 from angelspec.models.ops.loss import mtp_loss_from_hs
+from angelspec.models.ops.memory_chunks import chunked_argmax
 from angelspec.models.ops.mrope import validate_mrope_positions
 from angelspec.utils.distributed import get_draft_sp_group
 from angelspec.utils.logging import logger

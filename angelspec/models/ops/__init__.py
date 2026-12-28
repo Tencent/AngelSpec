@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from angelspec.models.ops.flex_attention import (
+from angelspec.models.ops.attention.flex import (
     build_eagle3_block_mask,
     compile_friendly_create_block_mask,
     compile_friendly_flex_attention,
@@ -26,7 +26,7 @@ from angelspec.models.ops.flex_attention import (
     generate_eagle3_mask,
 )
 from angelspec.models.ops.loss import compiled_forward_kl_loss
-from angelspec.models.ops.loss_mask import compute_assistant_loss_mask
+from angelspec.models.ops.loss.mask import compute_assistant_loss_mask
 
 __all__ = [
     "build_eagle3_block_mask",

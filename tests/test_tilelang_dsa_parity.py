@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from angelspec.models.draft.mtp import MTPConfig, MTPMLAAttention
-from angelspec.models.ops.tilelang_dsa import tilelang_dsa_available
+from angelspec.models.ops.attention.tilelang_dsa import tilelang_dsa_available
 
 pytestmark = pytest.mark.skipif(
     not tilelang_dsa_available(), reason="TileLang DSA kernels require CUDA and tilelang"

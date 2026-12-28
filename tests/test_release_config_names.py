@@ -57,7 +57,7 @@ def test_hy_v4_flash_dfly2_config_keeps_its_name_through_a_save(tmp_path):
 
 
 def test_dspark_trainer_builds_each_name_as_its_own_class():
-    from angelspec.training.dspark_trainer import DSparkTrainer
+    from angelspec.training.dflash_variants import DSparkTrainer
 
     tiny = dict(
         hidden_size=64,

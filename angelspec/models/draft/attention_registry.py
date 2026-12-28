@@ -10,18 +10,23 @@ DFlash decoder layer's attention arguments.
 import importlib
 from typing import Dict, Tuple
 
+from angelspec._compat import canonical_module_name
+
 _BUILDERS: Dict[str, str] = {
     "gqa": "angelspec.models.draft.dflash:build_gqa_attention",
-    "mla": "angelspec.models.draft.hy4_mla:build_hy4_self_attn",
-    "dsv41_mla": "angelspec.models.draft.dsv41_mla:build_dsv41_draft_attention",
-    "glm53_mla": "angelspec.models.draft.glm53_mla:build_glm53_draft_attention",
+    "mla": "angelspec.models.draft.adapters.hy4_mla:build_hy4_self_attn",
+    "dsv41_mla": "angelspec.models.draft.adapters.dsv41_mla:build_dsv41_draft_attention",
+    "glm53_mla": "angelspec.models.draft.adapters.glm53_mla:build_glm53_draft_attention",
 }
 
 
 def register_draft_attention(name: str, builder: str) -> None:
     """Register ``builder`` (``"module:function"``) as attention type ``name``."""
-    if _BUILDERS.get(name, builder) != builder:
-        raise ValueError(f"attention_type {name!r} is already registered as {_BUILDERS[name]}")
+    module, separator, function = builder.partition(":")
+    builder = canonical_module_name(module) + separator + function
+    current = _BUILDERS.get(name)
+    if current is not None and current != builder:
+        raise ValueError(f"attention_type {name!r} is already registered as {current}")
     _BUILDERS[name] = builder
 
 

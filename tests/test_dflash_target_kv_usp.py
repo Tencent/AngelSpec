@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from angelspec.data.positions import build_position_ids
 from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
 from angelspec.models.dspark import DSparkModel
-from angelspec.models.ops.tilelang_dsa import tilelang_dsa_available
+from angelspec.models.ops.attention.tilelang_dsa import tilelang_dsa_available
 from angelspec.models.target.target_kv_latent import TargetKVLatent
 from angelspec.utils import distributed as groups
 from tests.test_dflash_target_index import (

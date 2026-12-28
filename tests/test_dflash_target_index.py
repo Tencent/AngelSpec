@@ -42,8 +42,8 @@ from angelspec.models.draft.dflash import (
     windows_per_draft_layer,
 )
 from angelspec.models.draft.mtp import _fp8_round_trip
+from angelspec.models.ops.attention.tilelang_dsa import tilelang_dsa_available
 from angelspec.models.ops.mrope import MRotaryEmbedding
-from angelspec.models.ops.tilelang_dsa import tilelang_dsa_available
 from angelspec.models.target.target_indexer import (
     TargetIndexer,
     candidates_to_table,

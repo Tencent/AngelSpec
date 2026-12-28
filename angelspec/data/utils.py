@@ -29,7 +29,7 @@ import torch
 from datasets import IterableDataset, load_dataset
 from huggingface_hub import hf_hub_download, list_repo_files
 
-from angelspec.models.ops.loss_mask import compute_assistant_loss_mask
+from angelspec.models.ops.loss.mask import compute_assistant_loss_mask
 from angelspec.models.ops.mrope import validate_mrope_positions
 from angelspec.utils.logging import logger
 

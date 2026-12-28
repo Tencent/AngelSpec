@@ -1,20 +1,10 @@
 from angelspec.models.draft.dflash import DFlashConfig, build_target_layer_ids
-from angelspec.models.draft.dfly import DFlyConfig
-from angelspec.models.draft.dspark import DSparkConfig, dspark_training_key
+from angelspec.models.draft.dspark import dspark_training_key
 
 
 def offline_family(config):
-    if isinstance(config, DSparkConfig):
-        if config.model_arch not in ("dspark", "dflash"):
-            raise ValueError("DSparkConfig requires model_arch dspark or dflash")
-        family = "dspark"
-    elif isinstance(config, DFlyConfig):
-        if config.model_arch not in ("dflash", "dfly"):
-            raise ValueError("DFlyConfig has an incompatible model_arch")
-        family = "dfly"
-    elif type(config) is DFlashConfig and config.model_arch in ("dflash", "dflare"):
-        family = config.model_arch
-    else:
+    family = config.offline_family() if isinstance(config, DFlashConfig) else None
+    if family is None:
         raise ValueError(
             "Offline features support DFlash, DFly, DFlare and DSpark, not MTP/Eagle3"
         )
