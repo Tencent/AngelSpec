@@ -251,7 +251,11 @@ class SglDecodeEngineMixin:
                 "prompt": active_formatted_prompts,
                 "spec_training_data_id": active_data_ids,
                 "sampling_params": sampling_params,
-                "return_hidden_states": True,
+                # Do not pass return_hidden_states=True here: spec-training requests already
+                # capture full hidden states (batch.has_spec_training); this flag only
+                # makes the scheduler build req.hidden_states for every request via
+                # .cpu().clone().tolist() -- ignored by this caller, which reads the
+                # Mooncake keys.
             }
         else:
             input_ids_list_of_lists = []
@@ -277,7 +281,11 @@ class SglDecodeEngineMixin:
                 "spec_training_data_id": active_data_ids,
                 "packed_loss_mask": active_packed_loss_mask_list,
                 "sampling_params": sampling_params,
-                "return_hidden_states": True,
+                # Do not pass return_hidden_states=True here: spec-training requests already
+                # capture full hidden states (batch.has_spec_training); this flag only
+                # makes the scheduler build req.hidden_states for every request via
+                # .cpu().clone().tolist() -- ignored by this caller, which reads the
+                # Mooncake keys.
             }
 
         image_data = self._extract_image_data(active_multimodal_inputs)
