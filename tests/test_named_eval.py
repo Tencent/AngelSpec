@@ -5,7 +5,7 @@ import pytest
 
 from angelspec.config.eval_config import named_eval_datasets
 from angelspec.config.train_config import config_to_flat_args, load_config
-from angelspec.controller.eval import run_eval, setup_eval
+from angelspec.controller.eval import generate_eval_cache, run_eval, setup_eval
 
 
 def eval_args(tmp_path, cache=True):
@@ -174,6 +174,53 @@ def test_sequential_eval_named_metrics_cache_and_macro_mean(tmp_path, cache, hit
     assert len(group.saves) == (2 if cache and not hit else 0)
     if cache:
         assert group.loads[0] != group.loads[1]
+
+
+@pytest.mark.parametrize("counts", [[3, 2], [2, 2], [4, 4], [3, 0], [0, 0], []])
+def test_single_eval_rebuilds_incomplete_shards(tmp_path, counts):
+    args = eval_args(tmp_path)
+    args.eval_datasets = None
+    args.eval_data_path = str(tmp_path / "eval.jsonl")
+    controller = SimController([])
+    group = mock.Mock()
+    group.load_eval_cache.return_value = counts
+    group.cache_eval_samples.side_effect = [[1, 1], [2, 2], [3, 3]]
+    with mock.patch("angelspec.controller.eval.ray.get", side_effect=lambda value: value):
+        state = setup_eval(controller, group, args, 6)
+        assert not state.eval_cache_loaded
+        assert state.initial_eval_submit_count == 4
+        if any(counts):
+            group.clear_eval_cache.assert_called_once_with()
+        generate_eval_cache(controller, group, state)
+    assert group.cache_eval_samples.call_args_list == [mock.call(1)] * 3
+    group.async_save_eval_cache.assert_called_once_with(state.eval_cache_path)
+
+
+def test_single_eval_reuses_complete_shards(tmp_path):
+    args = eval_args(tmp_path)
+    args.eval_datasets = None
+    args.eval_data_path = str(tmp_path / "eval.jsonl")
+    group = mock.Mock()
+    group.load_eval_cache.return_value = [3, 3]
+    state = setup_eval(SimController([]), group, args, 6)
+    assert state.eval_cache_loaded
+    assert state.initial_eval_submit_count == 0
+    group.clear_eval_cache.assert_not_called()
+
+
+def test_single_eval_does_not_save_an_incomplete_rebuild(tmp_path):
+    args = eval_args(tmp_path)
+    args.eval_datasets = None
+    args.eval_data_path = str(tmp_path / "eval.jsonl")
+    controller = SimController([])
+    group = mock.Mock()
+    group.load_eval_cache.return_value = [0, 0]
+    group.cache_eval_samples.side_effect = [[1, 1], [2, 2], [3, 2]]
+    with mock.patch("angelspec.controller.eval.ray.get", side_effect=lambda value: value):
+        state = setup_eval(controller, group, args, 6)
+        with pytest.raises(RuntimeError, match="Incomplete eval cache"):
+            generate_eval_cache(controller, group, state)
+    group.async_save_eval_cache.assert_not_called()
 
 
 def test_logging_names_and_checkpoint_metadata(tmp_path):

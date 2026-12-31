@@ -143,6 +143,13 @@ def submit_initial_eval_chunk(controller, eval_state: EvalSetupState, args) -> i
     return initial_eval_submit_count
 
 
+def _eval_cache_complete(counts: list[int], samples: int, dp_size: int) -> bool:
+    # The controller pads named datasets and truncates single datasets to full
+    # DP batches. Sequence-parallel peers can report the same DP shard.
+    expected = samples // dp_size
+    return expected > 0 and bool(counts) and all(count == expected for count in counts)
+
+
 def generate_eval_cache(
     controller,
     train_group,
@@ -179,11 +186,12 @@ def generate_eval_cache(
         if ok:
             counts = train_group.cache_eval_samples(dispatch_bs // dp_size)
             dispatched_samples += dispatch_bs
-            if eval_state.dataset_name is not None and (
-                not counts or any(count != dispatched_samples // dp_size for count in counts)
-            ):
+            if not _eval_cache_complete(counts, dispatched_samples, dp_size):
+                eval_progress.close()
+                dataset = eval_state.dataset_name or "default"
                 raise RuntimeError(
-                    f"Incomplete eval cache for dataset {eval_state.dataset_name!r}: {counts}"
+                    f"Incomplete eval cache for dataset {dataset!r}: "
+                    f"expected {dispatched_samples // dp_size} per rank, got {counts}"
                 )
             if next_submit_idx < eval_dataset_size:
                 next_end = min(next_submit_idx + dispatch_bs, eval_dataset_size)
@@ -328,9 +336,7 @@ def run_named_eval(step, controller, train_group, state, args):
                 if current.eval_cache_path
                 else []
             )
-            expected = info["dispatch_samples"] // state.dp_size
-            complete = bool(loaded) and all(count == expected for count in loaded)
-            if not complete:
+            if not _eval_cache_complete(loaded, info["dispatch_samples"], state.dp_size):
                 train_group.clear_eval_cache()
                 submit_initial_eval_chunk(controller, current, args)
                 generate_eval_cache(
@@ -473,7 +479,7 @@ def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSet
     eval_state.eval_cache_path = os.path.join(cache_dir, "eval_cache", cache_key)
 
     loaded = train_group.load_eval_cache(eval_state.eval_cache_path)
-    if all(n > 0 for n in loaded):
+    if _eval_cache_complete(loaded, eval_dataset_size, args.dp_size):
         eval_state.eval_cache_loaded = True
         logger.info(
             f"Eval: loaded cached tensors from {eval_state.eval_cache_path} "
@@ -481,11 +487,9 @@ def setup_eval(controller, train_group, args, eval_dataset_size: int) -> EvalSet
         )
         return eval_state
 
-    # Partial load: some ranks loaded a shard (n>0), others got nothing
-    # (an interrupted previous save at this same dp_size). Appending fresh
-    # batches on top would leave stale+fresh ranks with divergent per-rank
-    # counts -> desynced FSDP all-gathers -> NCCL deadlock. Drop every
-    # rank's loaded cache so regeneration starts uniformly empty.
+    # Interrupted saves can leave a mix of old and new nonempty shards.
+    # Clear every rank before appending fresh results to avoid divergent
+    # forward counts and desynchronized FSDP collectives.
     if any(n > 0 for n in loaded):
         logger.warning(
             f"Eval: partial cache load (per-rank counts {loaded}); "
