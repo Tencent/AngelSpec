@@ -94,11 +94,11 @@ class TrainerActor(RayActor):
         # DSparkConfig and DFlyConfig both subclass DFlashConfig, so they MUST be
         # checked before the DFlashConfig branch.
         if isinstance(draft_model_config, DSparkConfig):
-            from angelspec.training.dspark_trainer import DSparkTrainer
+            from angelspec.training.dflash_variants import DSparkTrainer
 
             self._trainer = DSparkTrainer(args)
         elif isinstance(draft_model_config, DFlyConfig):
-            from angelspec.training.dfly_trainer import DFlyTrainer
+            from angelspec.training.dflash_variants import DFlyTrainer
 
             self._trainer = DFlyTrainer(args)
         elif isinstance(draft_model_config, DFlashConfig):

@@ -13,7 +13,11 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 
-from angelspec.models.draft.dsv41_mla import apply_rope, rope_cos_sin, rope_inv_freq
+from angelspec.models.draft.adapters.dsv41_mla import (
+    apply_rope,
+    rope_cos_sin,
+    rope_inv_freq,
+)
 from angelspec.models.target.block_quant import dequant_fp4_packed, dequant_fp8_blocks
 from angelspec.models.target.target_indexer import (
     _text_config,

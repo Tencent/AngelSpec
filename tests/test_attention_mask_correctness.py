@@ -11,8 +11,8 @@ from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from angelspec.models.draft.dfly import DFlyConfig, DFlyDraftModel
 from angelspec.models.draft.mtp import MTPConfig, MTPDraftModel, MTPMLAAttention
 from angelspec.models.mtp import MTPModel
-from angelspec.models.ops.attention_mask import mtp_validity_mask
-from angelspec.models.ops.sparse_indices import build_contiguous_causal_ranges
+from angelspec.models.ops.attention.indices import build_contiguous_causal_ranges
+from angelspec.models.ops.attention.masks import mtp_validity_mask
 
 
 @pytest.fixture(scope="module", autouse=True)

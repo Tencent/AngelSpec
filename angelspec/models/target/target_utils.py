@@ -242,7 +242,7 @@ class TargetLMHead(nn.Module):
 
             return Glm5NextTextRMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
         if model_type == "deepseek_v41":
-            from angelspec.models.draft.dsv41_mla import DSV41RMSNorm
+            from angelspec.models.draft.adapters.dsv41_mla import DSV41RMSNorm
 
             return DSV41RMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
 

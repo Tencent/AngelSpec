@@ -199,7 +199,7 @@ class MTPTrainer(Trainer):
                 mooncake_config.master_server_address, mooncake_config.metadata_server
             )
 
-        from angelspec.training.mtp_rope import configure_mtp_rope
+        from angelspec.training.position_config import configure_mtp_rope
         from angelspec.training.qwen35_mtp import (
             configure_qwen35_target,
             initialize_qwen35_mtp,
@@ -253,7 +253,7 @@ class MTPTrainer(Trainer):
                 )
                 logger.info("Qwen3.5 MTP initialization: %s", source)
         elif getattr(self.args, "offline_manifest_path", None):
-            from angelspec.training.offline_mtp import initialize_offline_mtp
+            from angelspec.training.offline import initialize_offline_mtp
 
             initialize_offline_mtp(self, draft_model, draft_model_config, target_model_path)
         elif getattr(self.args, "mtp_draft_opd", False):

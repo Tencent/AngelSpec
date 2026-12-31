@@ -20,6 +20,9 @@
 
 """AngelSpec - Torch native spec decode training framework."""
 
+from angelspec import (  # noqa: F401 - install legacy module aliases before loading models
+    _compat,
+)
 from angelspec.models import Eagle3Model
 from angelspec.models.dflash import DFlashModel
 from angelspec.models.draft import (

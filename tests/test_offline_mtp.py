@@ -31,10 +31,10 @@ from angelspec.training.offline import (
     attach_offline_data,
     configure_model,
     evaluate_offline,
+    initialize_offline_mtp,
     run_offline_training,
     validate_offline_args,
 )
-from angelspec.training.offline_mtp import initialize_offline_mtp
 from tests.offline_native import native_recipe, to_native
 
 

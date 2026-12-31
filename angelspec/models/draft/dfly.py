@@ -14,10 +14,6 @@ with a plain residual. Within it, ``attention_type`` picks DFlash's GQA block
 :mod:`angelspec.models.draft.attention_registry`.
 """
 
-# The hidden correction and the decoder-layer bodies (``layer_arch``) live with
-# the DFlash family — every drafter in it can carry them. They are re-exported
-# here because DFly is the path that defaults the correction on and ships the hy4
-# layer variant as its own config class.
 from functools import partial
 from typing import Optional
 
@@ -25,22 +21,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from angelspec.models.draft.dflare import DFlareDraftModel
-from angelspec.models.draft.dflash import (
-    DFlashConfig,
+from angelspec.models.draft.dflare import LayerFusionMixin
+from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from angelspec.models.heads.serial import (
     HiddenStatesCorrection,
-    build_draft_layers,
     build_hidden_correction,
 )
+from angelspec.models.ops.memory_chunks import chunked_context_call
 
 
 class DFlyConfig(DFlashConfig):
-    """DFly config: :class:`DFlashConfig` with the hidden correction on by default.
-
-    Every field is inherited, ``layer_arch`` and the hy4 iHC / MoE / attention
-    fields it selects included. The correction is what DFly adds over DFlare, so
-    the only difference is that ``enable_hidden_correction`` defaults to ``True``.
-    """
+    """Residual layer fusion with hidden correction enabled by default."""
 
     model_type = "qwen3"
 
@@ -48,8 +39,13 @@ class DFlyConfig(DFlashConfig):
         kwargs.setdefault("enable_hidden_correction", True)
         super().__init__(**kwargs)
 
+    def offline_family(self) -> str:
+        if self.model_arch not in ("dflash", "dfly"):
+            raise ValueError("DFlyConfig has an incompatible model_arch")
+        return "dfly"
 
-class DFlyDraftModel(DFlareDraftModel):
+
+class DFlyDraftModel(LayerFusionMixin, DFlashDraftModel):
     """DFlash decoder layers + DFlash FC context + DFlare fusion residual.
 
     Inherits the ``hidden_correction`` module from ``DFlashDraftModel`` (on by
@@ -57,15 +53,18 @@ class DFlyDraftModel(DFlareDraftModel):
 
     When hy4's ``indexer_types`` schedule shares DSA indexers between layers,
     they are held in ``indexers`` here (see
-    :func:`~angelspec.models.draft.hy4_mla.build_hy4_self_attns`).
+    :func:`~angelspec.models.draft.adapters.hy4_mla.build_hy4_self_attns`).
     """
 
     config_class = DFlyConfig
 
-    def __init__(self, config):
-        super().__init__(config)
-        self.context_chunk_size = 0
-        self.context_checkpoint = False
+    def _init_backbone(self, config) -> None:
+        # Older DFly initialized a DFlash FC before the decoder, then replaced
+        # it after fusion. Reuse its storage, preserving both RNG and key order.
+        projection = self._build_context_projection(config)
+        self._init_decoder_and_heads(config)
+        self._init_layer_fusion(config)
+        self.configure_context()
 
         target_hidden_size = getattr(config, "target_hidden_size", config.hidden_size)
         if target_hidden_size != config.hidden_size:
@@ -74,20 +73,27 @@ class DFlyDraftModel(DFlareDraftModel):
                 f"got target_hidden_size={target_hidden_size} and hidden_size={config.hidden_size}"
             )
 
-        self.context_proj = nn.Linear(
-            self.num_target_layers * target_hidden_size,
-            self.hidden_size,
-            bias=False,
+        if projection is None:
+            # The DFly trainer also accepts a plain DFlashConfig.
+            projection = nn.Linear(
+                self.num_target_layers * target_hidden_size, self.hidden_size, bias=False
+            )
+        else:
+            projection.reset_parameters()
+        self.context_proj = projection
+
+    def configure_context(self, *, chunk_size: int = 0, checkpoint: bool = False) -> None:
+        """Set runtime memory options without adding fields to saved configs."""
+        chunk_size = int(chunk_size)
+        if chunk_size < 0:
+            raise ValueError("dfly_context_chunk_size must be nonnegative")
+        self.context_chunk_size = chunk_size
+        self.context_checkpoint = bool(checkpoint)
+
+    def _context_call(self, function, *tensors) -> torch.Tensor:
+        return chunked_context_call(
+            function, tensors, self.context_chunk_size, self.context_checkpoint and self.training
         )
-
-    def _build_layers(self, config):
-        """Back to the DFlash-family layer stack, per ``layer_arch``.
-
-        DFly keeps DFlash's shared k_proj/v_proj for context and draft — DFlare's
-        separate context projections are the one thing it does not inherit — while
-        the fusion residual (``context_norm`` + ``layer_fusion_weights``) stays.
-        """
-        return build_draft_layers(config, self.num_layers)
 
     def _project_base_context(self, context_feature: torch.Tensor) -> torch.Tensor:
         """Apply DFlash's FC to stacked ``[B, S, T, D]`` target features."""
@@ -134,25 +140,15 @@ class DFlyDraftModel(DFlareDraftModel):
                 f"Expected {self.num_target_layers} target layers, got {context_feature.shape[2]}"
             )
 
-        from angelspec.models.ops.memory_chunks import chunked_context_call
-
-        base_context = chunked_context_call(
-            self._project_base_context,
-            (context_feature,),
-            self.context_chunk_size,
-            self.context_checkpoint and self.training,
-        )
+        base_context = self._context_call(self._project_base_context, context_feature)
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(base_context.dtype)
         else:
             draft_hidden = self.embed_tokens(draft_input_ids).to(base_context.dtype)
 
         for i, layer in enumerate(self.layers):
-            layer_context = chunked_context_call(
-                partial(self._build_layer_context, layer_idx=i),
-                (context_feature, base_context),
-                self.context_chunk_size,
-                self.context_checkpoint and self.training,
+            layer_context = self._context_call(
+                partial(self._build_layer_context, layer_idx=i), context_feature, base_context
             )
             draft_hidden = layer(
                 draft_hidden=draft_hidden,
@@ -163,7 +159,7 @@ class DFlyDraftModel(DFlareDraftModel):
                 full_ctx_len=full_ctx_len,
             )
 
-        return self.final_norm(draft_hidden)
+        return self._finalize_hidden(draft_hidden)
 
 
 __all__ = [

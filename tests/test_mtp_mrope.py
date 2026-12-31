@@ -9,9 +9,9 @@ import torch
 from angelspec.data.utils import DataCollatorWithPadding, MTPPackingCollator
 from angelspec.models.draft.mtp import MTPConfig, MTPDraftModel, MTPMLAAttention
 from angelspec.models.mtp import MTPModel
-from angelspec.models.ops.dsa_kernels import BoundDSAKernel, DSAKernel
+from angelspec.models.ops.attention.dsa_kernels import BoundDSAKernel, DSAKernel
 from angelspec.models.ops.mrope import MRotaryEmbedding, advance_mtp_positions
-from angelspec.training.mtp_rope import configure_mtp_rope
+from angelspec.training.position_config import configure_mtp_rope
 
 ROPE = {
     "rope_theta": 1e7,

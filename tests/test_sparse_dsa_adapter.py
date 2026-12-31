@@ -3,12 +3,12 @@ import math
 import torch
 
 from angelspec.models.draft.mtp import MTPConfig, MTPMLAAttention
-from angelspec.models.ops import dsa_kernels
-from angelspec.models.ops.sparse_indices import (
+from angelspec.models.ops.attention import dsa_kernels
+from angelspec.models.ops.attention.indices import (
     append_diagonal_kv_indices,
     build_contiguous_causal_ranges,
+    torch_lightning_indexer,
 )
-from angelspec.models.ops.sparse_mla import torch_lightning_indexer
 
 
 def test_build_contiguous_causal_ranges_plain():

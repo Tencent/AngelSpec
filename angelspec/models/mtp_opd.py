@@ -18,7 +18,7 @@ from angelspec.models.draft.mtp import (
     _interleaved_to_split_rope,
     _mtp_seq_all_gather,
 )
-from angelspec.models.ops.tilelang_dsa import (
+from angelspec.models.ops.attention.tilelang_dsa import (
     tilelang_lightning_indexer,
     tilelang_sparse_mla,
 )
@@ -94,7 +94,7 @@ class BranchIndexer:
         pooled, _, starts = ix._pool(keys[0], cu)
         self.pooled = ix._rope_last(pooled[None, :, None], cos[:, starts], sin[:, starts])[0, :, 0]
         if use_fp8 and len(self.pooled):
-            from angelspec.models.ops.opd_indexer import quantize_keys
+            from angelspec.models.ops.attention.indices import quantize_keys
 
             self.quantized = quantize_keys(self.pooled)
 
@@ -112,7 +112,7 @@ class BranchIndexer:
         if self.pooled.shape[0]:
             if self.use_fp8:
                 from angelspec.inference.engine.opd_vllm import stable_coarse_topk
-                from angelspec.models.ops.opd_indexer import fp8_coarse_logits
+                from angelspec.models.ops.attention.indices import fp8_coarse_logits
 
                 logits = fp8_coarse_logits(q, self.quantized, weights, stable)
                 groups = stable_coarse_topk(logits, stable, k)
@@ -158,7 +158,7 @@ class BranchIndexer:
                 ks[:, :, 0].reshape(1, -1, ix.rope_dim),
             ).reshape(n, extra_count, ix.head_dim)
             if self.use_fp8:
-                from angelspec.models.ops.opd_indexer import (
+                from angelspec.models.ops.attention.indices import (
                     fp8_coarse_logits,
                     quantize_keys,
                 )

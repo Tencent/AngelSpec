@@ -3,7 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from angelspec.models.ops.dfly_opd_loss import tempered_target_probs
+from angelspec.models.ops.loss.opd import tempered_target_probs
 
 
 def teacher_parity_metrics(reference, actual, head, temperature=0.9, top_k=0, top_p=1.0):

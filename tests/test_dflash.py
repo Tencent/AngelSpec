@@ -132,6 +132,17 @@ class TestDFlashDraftModel(unittest.TestCase):
         self.model = DFlashDraftModel(self.config).to(dtype=torch.float32)
         self.model.eval()
 
+    def test_plain_backbone_retains_opt_in_prenorm_hidden(self):
+        positions = torch.arange(4).unsqueeze(0)
+        context = torch.randn(1, 4, self.config.hidden_size)
+        inputs = (positions, context, positions, positions)
+        expected = self.model(*inputs)
+        self.assertFalse(hasattr(self.model, "confidence_hidden"))
+        self.config.confidence_on_prenorm_hidden = True
+        actual = self.model(*inputs)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(self.model.final_norm(self.model.confidence_hidden), actual)
+
     def test_forward_shapes(self):
         B, draft_len, ctx_len = 2, 8, 16
         H = self.config.hidden_size
@@ -1641,6 +1652,60 @@ class TestDFlashHiddenCorrection(unittest.TestCase):
         self.assertTrue(math.isfinite(base_loss))
         self.assertNotAlmostEqual(base_loss, perturbed_loss, places=5)
 
+    def test_on_policy_opd_across_loss_paths(self):
+        """The served chain supplies OPD predecessors, not the training labels."""
+        torch.manual_seed(7)
+        config = _make_config(H=32, V=64, num_target_layers=2)
+        config.enable_hidden_correction = True
+        draft = DFlashDraftModel(config)
+        draft.freeze_embedding()
+        model = DFlashModel(draft, block_size=4, num_anchors=3)
+        with torch.no_grad():
+            draft.hidden_correction.down_proj.weight.normal_(std=0.2)
+
+        ids = torch.arange(16).view(1, -1)
+        anchors = torch.tensor([[1, 5, 9]])
+        keep = torch.ones_like(anchors, dtype=torch.bool)
+        hidden = torch.randn(1, 12, 32, requires_grad=True)
+        head = torch.randn(64, 32)
+        # Serving starts slot 1 from the anchor, then feeds back its own picks.
+        previous = ids.gather(1, anchors)
+        expected = []
+        with torch.no_grad():
+            for slot in range(4):
+                corrected = draft.hidden_correction(
+                    hidden[:, slot::4], draft.embed_tokens(previous)
+                )
+                expected.append(corrected)
+                if slot > 0:
+                    previous = (corrected @ head.t()).argmax(-1)
+            expected = torch.stack(expected, dim=2)
+            proposals = (expected @ head.t()).argmax(-1)
+
+        for rows, checkpoint in ((0, False), (8, False), (8, True)):
+            model.loss_checkpoint_chunks = checkpoint
+            with (
+                self.subTest(rows=rows, checkpoint=checkpoint),
+                mock.patch.dict("os.environ", ANGELSPEC_DFLASH_LOSS_CHUNK=str(rows)),
+                mock.patch.object(
+                    model, "_draft_backbone", return_value=(hidden, anchors, keep, 3)
+                ),
+            ):
+                out = model(
+                    ids,
+                    [],
+                    torch.ones_like(ids).float(),
+                    head,
+                    return_draft=True,
+                    opd_on_policy_prev=True,
+                )
+                self.assertEqual(len(out), 7)
+                opd = out[6]
+                torch.testing.assert_close(opd["proposals"], proposals)
+                torch.testing.assert_close(opd["draft_hidden"], expected.flatten(1, 2))
+                grad = torch.autograd.grad(opd["draft_hidden"].sum(), hidden)[0]
+                self.assertGreater(grad.abs().sum().item(), 0)
+
     def test_rope_theta_from_rope_parameters(self):
         # hy4 target configs nest rope_theta; a DFlash config copied from one must
         # not silently fall back to the 10k default.
@@ -1672,8 +1737,8 @@ class TestDFlashDenseMLA(unittest.TestCase):
         return config
 
     def test_dense_body_keeps_its_ffn_and_swaps_the_attention(self):
+        from angelspec.models.draft.adapters.hy4_mla import Hy4DraftMLAAttention
         from angelspec.models.draft.dflash import DFlashDecoderLayer, DFlashMLP
-        from angelspec.models.draft.hy4_mla import Hy4DraftMLAAttention
 
         model = DFlashDraftModel(self._mla_config(num_hidden_layers=2))
         self.assertTrue(all(isinstance(layer, DFlashDecoderLayer) for layer in model.layers))

@@ -27,12 +27,12 @@ from transformers import AutoModelForCausalLM as AutoModelForCausalLMBase
 from transformers import LlamaConfig, PretrainedConfig, modeling_utils
 from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 
-from angelspec.models.draft.deepseek_eagle import Eagle3DeepseekV2ForCausalLM
+from angelspec.models.draft.adapters.deepseek_eagle import Eagle3DeepseekV2ForCausalLM
+from angelspec.models.draft.adapters.llama3_eagle import LlamaForCausalLMEagle3
 from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 from angelspec.models.draft.dfly import DFlyConfig, DFlyDraftModel
 from angelspec.models.draft.dfly2 import DFly2Config, DFly2DraftModel
 from angelspec.models.draft.dspark import DSparkConfig, DSparkDraftModel
-from angelspec.models.draft.llama3_eagle import LlamaForCausalLMEagle3
 from angelspec.models.draft.mtp import MTPConfig, MTPDraftModel
 from angelspec.utils.logging import logger
 
@@ -49,24 +49,37 @@ class AutoDraftModel(AutoModelForCausalLMBase):
     }
 
     @classmethod
-    def from_config(cls, config: PretrainedConfig, torch_dtype=None, **config_kwargs):
-        _model_cls = cls._model_mapping[type(config)]
-        # DFlare reuses DFlashConfig and is selected by ``model_arch == "dflare"``
-        # (matches the dispatch in dflash_trainer._build_draft_model). Without
-        # this, a DFlare checkpoint would be silently rebuilt as DFlash — its
-        # per-layer ``layer_fusion_weights`` dropped as unexpected keys — by e.g.
-        # tools/convert_to_hf.py.
-        if _model_cls is DFlashDraftModel and getattr(config, "fusion_type", None) == "gated_sum":
+    def resolve_model_class(cls, config: PretrainedConfig, *, family=None):
+        """Resolve the same architecture for training and checkpoint conversion.
+
+        Export uses the exact config class. Trainers can override it (e.g.
+        DFly with a plain DFlashConfig). A variant sharing a trainer can
+        declare that family while retaining its own registered architecture.
+        """
+        if family is None:
+            family = type(config)
+        elif getattr(type(config), "_trainer_family", None) is family:
+            # A local config subclass may not have its own model registration yet.
+            family = next(base for base in type(config).__mro__ if base in cls._model_mapping)
+        model_cls = cls._model_mapping[family]
+        if model_cls is not DFlashDraftModel:
+            return model_cls
+
+        # Both variants share DFlashConfig. Preserve gated_sum's precedence.
+        if getattr(config, "fusion_type", None) == "gated_sum":
             from angelspec.models.draft.dflash_gated import DFlashGatedDraftModel
 
-            _model_cls = DFlashGatedDraftModel
-        elif (
-            _model_cls is DFlashDraftModel and getattr(config, "model_arch", "dflash") == "dflare"
-        ):
+            return DFlashGatedDraftModel
+        if getattr(config, "model_arch", "dflash") == "dflare":
             from angelspec.models.draft.dflare import DFlareDraftModel
 
-            _model_cls = DFlareDraftModel
-        model = _model_cls(config, **config_kwargs)
+            return DFlareDraftModel
+        return model_cls
+
+    @classmethod
+    def from_config(cls, config: PretrainedConfig, torch_dtype=None, **config_kwargs):
+        model_cls = cls.resolve_model_class(config)
+        model = model_cls(config, **config_kwargs)
 
         if torch_dtype is not None:
             model = model.to(dtype=torch_dtype)

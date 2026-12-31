@@ -7,16 +7,16 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask, create_mask
 
 from angelspec.models.dflash import _create_dflash_mask_mod
+from angelspec.models.draft.adapters.dsv41_mla import DSV41DraftAttention, rope_inv_freq
+from angelspec.models.draft.adapters.glm53_mla import Glm53DraftAttention
+from angelspec.models.draft.adapters.hy4_mla import Hy4DraftMLAAttention
 from angelspec.models.draft.attention_registry import (
     build_draft_attention,
     draft_attention_types,
     register_draft_attention,
 )
 from angelspec.models.draft.dflash import DFlashAttention, DFlashConfig
-from angelspec.models.draft.dsv41_mla import DSV41DraftAttention, rope_inv_freq
-from angelspec.models.draft.glm53_mla import Glm53DraftAttention
-from angelspec.models.draft.hy4_mla import Hy4DraftMLAAttention
-from angelspec.models.ops.latent_attention import latent_attention
+from angelspec.models.ops.attention.mla import latent_attention
 
 H, CTX, BLOCK = 64, 10, 3
 
@@ -85,6 +85,8 @@ def test_registry_builds_each_family():
     assert isinstance(build_draft_attention(_config(DSV41), 0), DSV41DraftAttention)
     assert isinstance(build_draft_attention(_config(GLM53), 0), Glm53DraftAttention)
     assert set(draft_attention_types()) == {"gqa", "mla", "dsv41_mla", "glm53_mla"}
+    register_draft_attention("mla", "angelspec.models.draft.hy4_mla:build_hy4_self_attn")
+    register_draft_attention("mla", "angelspec.models.draft.adapters.hy4_mla:build_hy4_self_attn")
     with pytest.raises(ValueError, match="already registered"):
         register_draft_attention("gqa", "elsewhere:build")
     with pytest.raises(ValueError, match="attention_type must be one of"):

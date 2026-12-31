@@ -37,7 +37,7 @@ from angelspec.models.draft.dflash import (
     _rotate_half,
     build_target_layer_ids,
 )
-from angelspec.models.ops.attention_mask import block_mask_sdpa
+from angelspec.models.ops.attention.masks import block_mask_sdpa
 from angelspec.models.ops.ulysses import all_gather_seq
 from angelspec.utils.distributed import get_sp_ulysses_group
 from angelspec.utils.logging import logger
@@ -178,7 +178,7 @@ class DFlareAttention(nn.Module):
             v = torch.cat([v_ctx, v_draft], dim=2)
 
             if block_mask is not None and q.is_cuda:
-                from angelspec.models.ops.flex_attention import (
+                from angelspec.models.ops.attention.flex import (
                     compile_friendly_flex_attention,
                 )
 
@@ -221,7 +221,7 @@ class DFlareAttention(nn.Module):
             k = (k * cos_k) + (_rotate_half(k) * sin_k)
 
             if block_mask is not None and q.is_cuda:
-                from angelspec.models.ops.flex_attention import (
+                from angelspec.models.ops.attention.flex import (
                     compile_friendly_flex_attention,
                 )
 
@@ -282,69 +282,21 @@ class DFlareDecoderLayer(nn.Module):
         return draft_hidden
 
 
-class DFlareDraftModel(DFlashDraftModel):
-    """DFlare draft model with learnable per-layer target fusion.
+class LayerFusionMixin:
+    """Stack target features and learn one distribution per draft layer.
 
-    Reuses ``DFlashConfig`` (config_class) and DFlash's embedding/lm_head plumbing
-    (load_embedding/freeze_embedding inherited). Three overrides vs DFlash:
-      * ``layer_fusion_weights[num_draft_layers, T]`` replaces ``context_proj``.
-      * ``extract_context_feature`` stacks (no projection); ``forward`` fuses
-        per-layer.
-      * ``_build_layers`` builds ``DFlareDecoderLayer`` (separate context K/V).
+    DFlare uses the mixture alone. DFly adds it to the shared FC output.
+    Neither the attention projections nor the forward pass are shared here.
     """
 
-    config_class = DFlashConfig
-
-    def __init__(self, config):
-        # DFlashDraftModel.__init__ builds context_proj / context_norm and calls
-        # our _build_layers for the layer stack; we swap the fusion mechanism below.
-        super().__init__(config)
-
-        # Drop the DFlash single-context projection; DFlare fuses per draft layer.
-        # (Removing the attributes keeps the state_dict clean and avoids dead
-        # params being sharded/optimized.)
-        if hasattr(self, "context_proj"):
-            del self.context_proj
-        if hasattr(self, "context_norm"):
-            del self.context_norm
-
+    def _init_layer_fusion(self, config) -> None:
         # Learnable fusion logits: one softmax distribution over the T target
         # layers per draft layer. [num_draft_layers, num_target_layers]
         self.layer_fusion_weights = nn.Parameter(
             torch.empty(self.num_layers, self.num_target_layers)
         )
-        # Normalize fused context per draft layer before it enters attention
-        # (replaces DFlash's context_norm, but applied to the per-layer fusion).
         self.context_norm = DFlashRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self._init_fusion_weights()
-
-    def _build_layers(self, config):
-        """DFlare layers (separate context/draft K/V) — the dense GQA body only.
-
-        Neither the MoE bodies nor hy4's MLA block has a counterpart for
-        ``k_proj_target`` / ``v_proj_target``, so those combinations are rejected
-        rather than silently dropping DFlare's defining change. DFly is the drafter
-        that pairs them with per-layer fusion.
-        """
-        layer_arch = str(getattr(config, "layer_arch", "dflash"))
-        if layer_arch != "dflash":
-            raise ValueError(
-                f"{type(self).__name__} has no {layer_arch!r} layer body: DFlare's separate "
-                "context K/V projections exist only in DFlareDecoderLayer. Use DFly or "
-                f"DFlash for layer_arch={layer_arch!r}."
-            )
-        attention_type = str(getattr(config, "attention_type", "gqa"))
-        if attention_type != "gqa":
-            raise ValueError(
-                f"{type(self).__name__} has no {attention_type!r} attention block for the same "
-                "reason: an MLA block down-projects one shared KV source, so there is nowhere "
-                "to put DFlare's per-source projections. Use DFlash or DFly for "
-                f"attention_type={attention_type!r}."
-            )
-        return (
-            nn.ModuleList([DFlareDecoderLayer(config) for _ in range(self.num_layers)]),
-            None,
-        )
 
     def _init_fusion_weights(self) -> None:
         """Distance-based prior: each draft layer initially prefers the target
@@ -378,6 +330,47 @@ class DFlareDraftModel(DFlashDraftModel):
         debug run does not silently upcast (and bloat) the context tensor.
         """
         return torch.stack(all_hidden_states, dim=2)  # [B, seq, T, D]
+
+
+class DFlareDraftModel(LayerFusionMixin, DFlashDraftModel):
+    """Per-layer target fusion with separate context and draft K/V projections."""
+
+    config_class = DFlashConfig
+
+    def _init_backbone(self, config) -> None:
+        # Historically the discarded FC consumed the first random draw. Keep the
+        # seeded decoder initialization without registering any unused parameters.
+        self._build_context_projection(config)
+        self._init_decoder_and_heads(config)
+        self._init_layer_fusion(config)
+
+    def _build_layers(self, config):
+        """DFlare layers (separate context/draft K/V) — the dense GQA body only.
+
+        Neither the MoE bodies nor hy4's MLA block has a counterpart for
+        ``k_proj_target`` / ``v_proj_target``, so those combinations are rejected
+        rather than silently dropping DFlare's defining change. DFly is the drafter
+        that pairs them with per-layer fusion.
+        """
+        layer_arch = str(getattr(config, "layer_arch", "dflash"))
+        if layer_arch != "dflash":
+            raise ValueError(
+                f"{type(self).__name__} has no {layer_arch!r} layer body: DFlare's separate "
+                "context K/V projections exist only in DFlareDecoderLayer. Use DFly or "
+                f"DFlash for layer_arch={layer_arch!r}."
+            )
+        attention_type = str(getattr(config, "attention_type", "gqa"))
+        if attention_type != "gqa":
+            raise ValueError(
+                f"{type(self).__name__} has no {attention_type!r} attention block for the same "
+                "reason: an MLA block down-projects one shared KV source, so there is nowhere "
+                "to put DFlare's per-source projections. Use DFlash or DFly for "
+                f"attention_type={attention_type!r}."
+            )
+        return (
+            nn.ModuleList([DFlareDecoderLayer(config) for _ in range(self.num_layers)]),
+            None,
+        )
 
     def forward(
         self,
@@ -418,7 +411,7 @@ class DFlareDraftModel(DFlashDraftModel):
                 full_ctx_len=full_ctx_len,
             )
 
-        return self.final_norm(draft_hidden)
+        return self._finalize_hidden(draft_hidden)
 
 
 __all__ = [

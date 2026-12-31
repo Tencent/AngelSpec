@@ -28,7 +28,7 @@ from angelspec.models.eagle3 import (
 )
 from angelspec.models.mtp import MTPModel
 from angelspec.models.ops.loss import compiled_forward_kl_loss
-from angelspec.models.ops.loss_mask import compute_assistant_loss_mask
+from angelspec.models.ops.loss.mask import compute_assistant_loss_mask
 
 __all__ = [
     "Eagle3Model",

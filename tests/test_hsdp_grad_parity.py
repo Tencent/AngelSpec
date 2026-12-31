@@ -88,7 +88,7 @@ def test_hsdp_shard_size_defaults_to_per_node_dp_width():
 
 
 def test_flex_localize_passthrough_for_plain_tensor():
-    from angelspec.models.ops.flex_attention import _localize_flex_tensor
+    from angelspec.models.ops.attention.flex import _localize_flex_tensor
 
     tensor = torch.randn(2, 3)
     assert _localize_flex_tensor(tensor, "query") is tensor
@@ -173,7 +173,7 @@ def _test_flex_dtensor_boundary():
     from torch.distributed.tensor import DTensor
     from torch.distributed.tensor.placement_types import Replicate, Shard
 
-    from angelspec.models.ops.flex_attention import (
+    from angelspec.models.ops.attention.flex import (
         compile_friendly_create_block_mask,
         compile_friendly_flex_attention,
     )

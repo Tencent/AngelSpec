@@ -50,19 +50,16 @@ import torch
 import torch.nn.functional as F
 
 from angelspec.models.dflash import DFlashModel
-from angelspec.models.draft.attentive_correction import (
+from angelspec.models.draft.adapters.hy4_mla import Hy4DraftMLAAttention
+from angelspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+from angelspec.models.draft.mtp import _apply_rope_split, _interleaved_to_split_rope
+from angelspec.models.heads.attentive_correction import (
     AttentiveCorrection,
     init_block_kv_b,
     init_from_attention,
 )
-from angelspec.models.draft.dflash import (
-    DFlashConfig,
-    DFlashDraftModel,
-    HiddenStatesCorrection,
-)
-from angelspec.models.draft.hy4_mla import Hy4DraftMLAAttention
-from angelspec.models.draft.mtp import _apply_rope_split, _interleaved_to_split_rope
-from angelspec.models.ops.tilelang_dsa import tilelang_dsa_available
+from angelspec.models.heads.serial import HiddenStatesCorrection
+from angelspec.models.ops.attention.tilelang_dsa import tilelang_dsa_available
 from tests.test_dflash_target_kv import (
     RANK,
     ROPE,
@@ -527,7 +524,7 @@ class TestGatedBlockKeys(_BlockFixture, unittest.TestCase):
             self.assertEqual(float(getattr(corr, name).abs().sum()), 0.0, name)
         self.assertEqual(float(corr.block_gate.weight.abs().sum()), 0.0)
         with (
-            mock.patch("angelspec.models.draft.attentive_correction.MAX_BLOCK_SLOTS", 2),
+            mock.patch("angelspec.models.heads.attentive_correction.MAX_BLOCK_SLOTS", 2),
             self.assertRaisesRegex(ValueError, "up to 2 slots"),
         ):
             self._read(corr)

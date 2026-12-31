@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """The intra-block correction of a drafted slot: DFly's hidden correction plus DFly2's
-attentive correction (``angelspec.models.draft.attentive_correction``).
+attentive correction (``angelspec.models.heads.attentive_correction``).
 
 Slot k is corrected from the token drafted before it. Its inputs are the slot's
 normalized hidden state next to the normalized embedding of that token, and from them
