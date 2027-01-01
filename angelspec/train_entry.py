@@ -116,6 +116,20 @@ class _InitTimer:
         logger.info("\n".join(lines))
 
 
+def _engine_init_timeout(args, default: int = 300) -> int:
+    """Seconds to wait for the inference engines to finish initializing.
+
+    ``inference.sglang.init_timeout`` flattens to ``sglang_init_timeout``, which is
+    what ``inference/factory.py`` reads; the bare ``f"{engine_type}_init_timeout"``
+    this replaces asked for ``sgl_init_timeout`` on an sgl run, a key no config
+    section produces, so every sgl run silently waited the default.
+    """
+    engine_type = getattr(args, "inference_engine_type", "hf")
+    # The config section is "sglang"; the engine type is "sgl".
+    prefix = "sglang" if engine_type == "sgl" else engine_type
+    return int(getattr(args, f"{prefix}_init_timeout", default))
+
+
 def parse_config():
     """Parse YAML config and convert to flat args.
 
@@ -1141,11 +1155,10 @@ def _run_dump_only(args, controller, timer):
         inference_engines, engine_init_refs = prepare_inference_engines(
             args, pgs["inference"], mooncake_config
         )
-    engine_type = getattr(args, "inference_engine_type", "hf")
     timer.wait(
         "Inference engine initialization",
         engine_init_refs,
-        timeout=getattr(args, f"{engine_type}_init_timeout", 300),
+        timeout=_engine_init_timeout(args),
     )
     with timer.phase("Setup dump-only capture"):
         attach_online_dump_writer(
@@ -1288,8 +1301,7 @@ def run_training(args):
         f"inference engines to initialize in parallel..."
     )
     all_init_refs = train_init_refs + engine_init_refs + eval_init_refs + score_init_refs
-    engine_type = getattr(args, "inference_engine_type", "hf")
-    init_timeout = getattr(args, f"{engine_type}_init_timeout", 300)
+    init_timeout = _engine_init_timeout(args)
     try:
         all_results = timer.wait(
             "Actor initialization",

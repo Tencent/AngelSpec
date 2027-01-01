@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import atexit
+import collections
 import ctypes
 import os
 import random
@@ -64,6 +65,41 @@ def _subprocess_preexec():
     ctypes.CDLL("libc.so.6").prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
 
 
+# mooncake_master binds three TCP ports and treats a bind failure as fatal, but
+# only the metrics/admin one says why (master.cpp:1741). When the RPC port is
+# taken, coro_rpc's server.start() returns non-zero and main returns it without
+# a log line (master.cpp:1786), so the process simply exits 1 about a second
+# after announcing "Serving". Probing the ports first turns that silent death
+# into a warning plus a free port.
+_DEFAULT_METRICS_PORT = 9003
+_PORT_SCAN_STEPS = 64
+
+
+def _port_is_free(port: int) -> bool:
+    """Whether ``port`` can still be bound for listening on this host."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("", port))
+            return True
+        except OSError:
+            return False
+
+
+def _next_free_port(start: int, claimed: frozenset[int] = frozenset()) -> int:
+    """First free port at or after ``start`` that is not already ``claimed``.
+
+    Searches ``_PORT_SCAN_STEPS`` ports. ``claimed`` holds the ports this master
+    has already picked for its other listeners, which are free in the kernel's
+    view but would fail to bind.
+    """
+    for port in range(start, start + _PORT_SCAN_STEPS):
+        if port not in claimed and _port_is_free(port):
+            return port
+    raise RuntimeError(
+        f"No free port for the mooncake master in [{start}, {start + _PORT_SCAN_STEPS})"
+    )
+
+
 class MooncakeMaster(RayActor):
     """Ray actor that wraps the mooncake master subprocess.
 
@@ -75,6 +111,8 @@ class MooncakeMaster(RayActor):
     def __init__(self):
         self._process = None
         self._info = {}
+        self._stderr_tail = collections.deque(maxlen=40)
+        self._log_threads = []
 
     def start(
         self,
@@ -82,25 +120,80 @@ class MooncakeMaster(RayActor):
         http_port: int,
         http_host: str = "0.0.0.0",
         kv_lease_ttl_s: float = 5.0,
+        metrics_port: int | None = None,
+        max_attempts: int = 3,
     ) -> dict:
-        """Launch the mooncake master subprocess.
+        """Launch the mooncake master subprocess, retrying on fresh ports.
+
+        The master can also exit(1) about a second after "Serving" with its
+        ports free (seen once in ~35 starts on 2026-12-10, same log as a taken
+        port), so a failed attempt is retried on different ports instead of
+        taking the whole run down.
 
         Args:
             port: gRPC port for mooncake master.
             http_port: HTTP metadata server port.
             http_host: HTTP metadata server host.
             kv_lease_ttl_s: Default KV object lease TTL in seconds.
+            metrics_port: Port for the master's metrics/admin HTTP server.
+                Defaults to the binary's own default (9003), which another
+                mooncake master on the same host is likely to hold.
 
         Returns:
-            Dict with "master_addr" and "metadata_port".
+            Dict with "master_addr" and "metadata_port" — the ports actually
+            bound, which differ from the requested ones when one was taken.
 
         Raises:
             FileNotFoundError: If binary is not found.
-            RuntimeError: If process fails to start.
+            RuntimeError: If the process fails to start on every attempt.
         """
         mooncake_bin = resolve_mooncake_master_bin()
         if not os.path.exists(mooncake_bin):
             raise FileNotFoundError(f"mooncake_master binary not found at {mooncake_bin}")
+
+        for attempt in range(1, max_attempts + 1):
+            # The first attempt asks for the requested ports (moved only if
+            # taken). A retry deliberately starts past them, because a port
+            # that just killed the master may still look free.
+            offset = attempt - 1
+            try:
+                return self._start_once(
+                    mooncake_bin,
+                    port + offset,
+                    http_port + offset,
+                    http_host,
+                    kv_lease_ttl_s,
+                    None if metrics_port is None else metrics_port + offset,
+                )
+            except RuntimeError as error:
+                self.shutdown()
+                if attempt == max_attempts:
+                    raise
+                logger.warning(
+                    "mooncake master did not come up (attempt %d/%d): %s; retrying on other ports",
+                    attempt,
+                    max_attempts,
+                    error,
+                )
+        raise RuntimeError("mooncake master failed to start")  # pragma: no cover
+
+    def _start_once(
+        self,
+        mooncake_bin: str,
+        port: int,
+        http_port: int,
+        http_host: str,
+        kv_lease_ttl_s: float,
+        metrics_port: int | None,
+    ) -> dict:
+        """Start the master once on free ports and wait for it to answer.
+
+        The ports are the ones to try; each is moved on only if it is taken.
+        """
+        self._stderr_tail.clear()
+        self._log_threads.clear()
+
+        port, http_port, metrics_port = self._resolve_ports(port, http_port, metrics_port)
 
         cmd = [
             mooncake_bin,
@@ -112,6 +205,9 @@ class MooncakeMaster(RayActor):
             f"--http_metadata_server_host={http_host}",
             "--enable_http_metadata_server=true",
             f"--default_kv_lease_ttl={int(kv_lease_ttl_s * 1000)}",
+            # Never leave this to the binary's default: a second master on the
+            # host (its default is also 9003) makes this one exit(1) silently.
+            f"--metrics_port={metrics_port}",
         ]
 
         logger.info(f"Starting mooncake master on port {port}")
@@ -155,8 +251,10 @@ class MooncakeMaster(RayActor):
         time.sleep(2)
 
         if self._process.poll() is not None:
+            self._drain_master_output()
             raise RuntimeError(
-                f"mooncake master failed to start (exit code: {self._process.returncode})"
+                f"mooncake master failed to start (exit code: {self._process.returncode})."
+                f"{self._last_master_output()}"
             )
 
         host = self.get_node_ip()
@@ -169,8 +267,10 @@ class MooncakeMaster(RayActor):
                         break
                 except OSError:
                     if self._process.poll() is not None:
+                        self._drain_master_output()
                         raise RuntimeError(
-                            f"mooncake master died during startup (exit code: {self._process.returncode})"
+                            f"mooncake master died during startup (exit code: "
+                            f"{self._process.returncode}).{self._last_master_output()}"
                         )
                     if time.monotonic() >= deadline:
                         raise RuntimeError(
@@ -185,6 +285,54 @@ class MooncakeMaster(RayActor):
 
         logger.info(f"mooncake master started (PID: {self._process.pid})")
         return self._info
+
+    @staticmethod
+    def _resolve_ports(
+        port: int, http_port: int, metrics_port: int | None
+    ) -> tuple[int, int, int]:
+        """Return free (rpc, metadata_http, metrics) ports, moving off taken ones.
+
+        The three ports are distinct by construction: a replacement never lands
+        on a port this call already picked, so two adjacent taken ports cannot
+        collapse onto one.
+        """
+        wanted = [
+            ("RPC", port),
+            ("metadata HTTP", http_port),
+            ("metrics/admin", _DEFAULT_METRICS_PORT if metrics_port is None else metrics_port),
+        ]
+        resolved: list[int] = []
+        claimed: set[int] = set()
+        for label, candidate in wanted:
+            if candidate in claimed or not _port_is_free(candidate):
+                replacement = _next_free_port(candidate + 1, frozenset(claimed))
+                logger.warning(
+                    "mooncake master %s port %d is not available; using %d instead "
+                    "(the master exits(1) without a log line when a port is taken)",
+                    label,
+                    candidate,
+                    replacement,
+                )
+                candidate = replacement
+            claimed.add(candidate)
+            resolved.append(candidate)
+        return resolved[0], resolved[1], resolved[2]
+
+    def _drain_master_output(self) -> None:
+        """Let the log readers reach EOF so the tail below is complete.
+
+        The master can exit before its last lines are read; without this the
+        exception would carry a truncated tail. A bounded wait keeps a stuck
+        reader from turning a failure into a hang.
+        """
+        for t in self._log_threads:
+            t.join(timeout=1.0)
+
+    def _last_master_output(self) -> str:
+        """The master's last stderr lines, for an exception message."""
+        if not self._stderr_tail:
+            return " The master printed nothing to stderr."
+        return " Last master output:\n" + "\n".join(self._stderr_tail)
 
     def health_check(self) -> bool:
         """Check if the subprocess is still running."""
@@ -205,11 +353,14 @@ class MooncakeMaster(RayActor):
                     line = line.decode("utf-8", errors="replace")
                 line = line.rstrip("\n")
                 if line:
+                    if name == "stderr":
+                        self._stderr_tail.append(line)
                     # Preserve the master's diagnostics at the normal run log level.
                     logger.info(f"[mooncake_master {name}] {line}")
 
         t = threading.Thread(target=_reader, daemon=True)
         t.start()
+        self._log_threads.append(t)
 
     def shutdown(self):
         """Gracefully terminate the subprocess and its entire process group."""
@@ -354,9 +505,12 @@ def launch_mooncake_master(args):
     actor = RemoteActor.options(**actor_options).remote()
 
     kv_lease_ttl_s = getattr(args, "mooncake_kv_lease_ttl_s", 5.0)
+    metrics_port = getattr(args, "mooncake_metrics_port", None)
 
     try:
-        info = ray.get(actor.start.remote(port, http_port, http_host, kv_lease_ttl_s))
+        info = ray.get(
+            actor.start.remote(port, http_port, http_host, kv_lease_ttl_s, metrics_port)
+        )
         # Write back resolved values (actor may have updated host from node IP)
         args.mooncake_master_server_address = info["master_addr"]
         args.mooncake_metadata_port = info["metadata_port"]

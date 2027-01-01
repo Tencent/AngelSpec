@@ -18,16 +18,41 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import os
+
 from transformers import AutoTokenizer
 
 from angelspec.utils.hf_config_registry import register_extra_hf_configs
 from angelspec.utils.logging import logger
 
+# A checkpoint may ship its tokenizer only in a slow form (Qwen4's tiktoken-based
+# Qwen4Tokenizer) and keep a fast ``tokenizer.json`` build under this directory.
+_COMPAT_TOKENIZER_DIR = "tokenizer-compat"
+
 
 def load_tokenizer(name_or_path: str, **kwargs):
     register_extra_hf_configs()
     kwargs.setdefault("use_fast", True)
-    return AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+    tokenizer = AutoTokenizer.from_pretrained(name_or_path, **kwargs)
+    if getattr(tokenizer, "is_fast", True):
+        return tokenizer
+
+    # The loss mask is computed from the tokenizer's offset mapping, which a slow
+    # tokenizer cannot return; without it every conversation dies with a bare
+    # AttributeError inside the tokenizing worker pool.
+    compat_path = os.path.join(name_or_path, _COMPAT_TOKENIZER_DIR)
+    if not os.path.isfile(os.path.join(compat_path, "tokenizer.json")):
+        return tokenizer
+
+    compat = AutoTokenizer.from_pretrained(compat_path, **kwargs)
+    if not getattr(compat, "is_fast", False):
+        return tokenizer
+    logger.info(
+        "Tokenizer %s is not a fast tokenizer; using %s so offset mapping is available",
+        type(tokenizer).__name__,
+        compat_path,
+    )
+    return compat
 
 
 def get_assistant_token_ids(
